@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use fetchtrek_ipc::{TaskProgress, TaskSummary, TelemetrySnapshot};
+use fetchtrek_ipc::{IpcResponse, TaskProgress, TaskSummary, TelemetrySnapshot};
 use fetchtrek_types::TaskState;
 use fetchtrek_ui::clipboard::{
     inspect_clipboard_for_url, read_clipboard_text, write_clipboard_text,
 };
 use fetchtrek_ui::config::resolve_destination_file_path;
-use fetchtrek_ui::ipc_bridge::detect_missing_active_tasks;
+use fetchtrek_ui::ipc_bridge::{detect_missing_active_tasks, should_refresh_on_response};
 use fetchtrek_ui::store::{format_eta, TaskModelRecord, TaskStore};
 use fetchtrek_ui::{MainWindow, TaskDisplayStatus, TaskRowData};
 use slint::{Model, VecModel};
@@ -348,4 +348,59 @@ fn test_detect_missing_active_tasks() {
         &active_ids,
         &finished_snapshot
     ));
+}
+
+#[test]
+fn test_should_refresh_on_response() {
+    assert!(should_refresh_on_response(&IpcResponse::TaskCreated {
+        task_id: 42,
+        uuid: "u-42".to_string(),
+    }));
+    assert!(should_refresh_on_response(&IpcResponse::TaskUpdated {
+        task_id: 42,
+        status: TaskState::Paused,
+    }));
+    assert!(should_refresh_on_response(&IpcResponse::Error {
+        code: 500,
+        message: "probe failed".to_string(),
+    }));
+    assert!(!should_refresh_on_response(&IpcResponse::Pong));
+    assert!(!should_refresh_on_response(&IpcResponse::TaskList {
+        tasks: vec![],
+    }));
+}
+
+#[test]
+fn test_sync_tasks_drops_stale_ids_and_adopts_daemon_id() {
+    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
+        Ok(Ok(w)) => w,
+        Ok(Err(e)) => {
+            eprintln!("Skipping UI window test in headless environment without display: {e}");
+            return;
+        }
+        Err(_) => {
+            eprintln!("Skipping UI window test: backend platform initialization panicked");
+            return;
+        }
+    };
+    let model = Rc::new(VecModel::<TaskRowData>::default());
+    let mut store = TaskStore::new(model.clone());
+
+    let stale = TaskModelRecord::new(
+        1,
+        "100Mb.dat".to_string(),
+        "https://proof.ovh.net/files/100Mb.dat".to_string(),
+        "C:\\Downloads\\100Mb.dat".to_string(),
+    );
+    store.add_task(stale, &window);
+
+    let mut daemon_summary = make_test_summaries().into_iter().next().unwrap();
+    daemon_summary.id = 42;
+    daemon_summary.filename = "100Mb.dat".to_string();
+
+    store.sync_tasks(vec![daemon_summary], &window);
+
+    assert_eq!(model.row_count(), 1);
+    assert_eq!(model.row_data(0).unwrap().id.as_str(), "42");
+    assert_eq!(store.selected_task_id, Some(42));
 }

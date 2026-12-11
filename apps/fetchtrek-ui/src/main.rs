@@ -6,7 +6,7 @@ use fetchtrek_types::TaskState;
 use fetchtrek_ui::clipboard;
 use fetchtrek_ui::config;
 use fetchtrek_ui::ipc_bridge::{self, UiCommand};
-use fetchtrek_ui::store::{self, init_store, with_store, with_store_mut};
+use fetchtrek_ui::store::{init_store, with_store, with_store_mut};
 use fetchtrek_ui::tray::{self, TrayAction};
 use fetchtrek_ui::*;
 use slint::VecModel;
@@ -450,20 +450,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     let conns = Some(form.connections as usize);
 
                     let _ = cmd_tx.try_send(UiCommand::AddTask {
-                        url: url.clone(),
+                        url,
                         destination_path: dest,
                         filename,
                         connections: conns,
-                    });
-
-                    let new_id = with_store(|st| st.tasks.keys().max().copied().unwrap_or(0) + 1)
-                        .unwrap_or(1);
-
-                    let mut record = store::TaskModelRecord::new(new_id, task_name, url, dest_path);
-                    record.connection_count = form.connections.max(1) as usize;
-                    record.status = fetchtrek_types::TaskState::Transferring;
-                    with_store_mut(|st| {
-                        st.add_task(record, &win);
                     });
                 }
             }

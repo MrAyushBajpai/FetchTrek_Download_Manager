@@ -67,6 +67,16 @@ pub fn detect_missing_active_tasks(
         .any(|id| !snapshot.tasks.iter().any(|p| p.task_id == *id))
 }
 
+/// Returns true when an IPC response indicates daemon state changed and the task list should refresh.
+pub fn should_refresh_on_response(resp: &IpcResponse) -> bool {
+    matches!(
+        resp,
+        IpcResponse::TaskCreated { .. }
+            | IpcResponse::TaskUpdated { .. }
+            | IpcResponse::Error { .. }
+    )
+}
+
 async fn request_task_list(
     stream: &mut fetchtrek_ipc::IpcStream,
     correlation_gen: &AtomicU32,
@@ -136,20 +146,30 @@ async fn run_bridge_worker(
                                             });
                                         }
                                     } else if frame.header.message_type == MessageType::Response.as_u8() {
-                                        if let Ok((IpcResponse::TaskList { tasks }, _)) = decode_response(&frame) {
-                                            known_active_ids = tasks
-                                                .iter()
-                                                .filter(|t| t.status.is_active())
-                                                .map(|t| t.id)
-                                                .collect();
-                                            let weak = weak_window.clone();
-                                            let _ = slint::invoke_from_event_loop(move || {
-                                                if let Some(win) = weak.upgrade() {
-                                                    with_store_mut(|st| {
-                                                        st.sync_tasks(tasks, &win);
-                                                    });
-                                                }
-                                            });
+                                        if let Ok((resp, _)) = decode_response(&frame) {
+                                            if let IpcResponse::Error { code, ref message } = resp {
+                                                eprintln!("[fetchtrek-ui] Daemon error ({code}): {message}");
+                                            }
+                                            if should_refresh_on_response(&resp)
+                                                && !request_task_list(&mut stream, &correlation_gen).await
+                                            {
+                                                break;
+                                            }
+                                            if let IpcResponse::TaskList { tasks } = resp {
+                                                known_active_ids = tasks
+                                                    .iter()
+                                                    .filter(|t| t.status.is_active())
+                                                    .map(|t| t.id)
+                                                    .collect();
+                                                let weak = weak_window.clone();
+                                                let _ = slint::invoke_from_event_loop(move || {
+                                                    if let Some(win) = weak.upgrade() {
+                                                        with_store_mut(|st| {
+                                                            st.sync_tasks(tasks, &win);
+                                                        });
+                                                    }
+                                                });
+                                            }
                                         }
                                     }
                                 }
