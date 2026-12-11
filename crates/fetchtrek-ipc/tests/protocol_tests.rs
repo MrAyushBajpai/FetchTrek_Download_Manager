@@ -32,6 +32,9 @@ fn test_rpc_codec_round_trip() {
             status_filter: None,
         },
         IpcRequest::QueryTask { task_id: 104 },
+        IpcRequest::SetSpeedLimit {
+            bytes_per_sec: 5 * 1024 * 1024,
+        },
     ];
 
     for (i, req) in requests.iter().enumerate() {
@@ -70,6 +73,7 @@ fn test_rpc_codec_round_trip() {
                 status: TaskState::Transferring,
                 speed_bps: 100_000,
                 progress_percent: 50.0,
+                protocol: "http".to_string(),
             }],
         },
         IpcResponse::TaskDetail {
@@ -84,7 +88,11 @@ fn test_rpc_codec_round_trip() {
                 status: TaskState::Completed,
                 speed_bps: 0,
                 progress_percent: 100.0,
+                protocol: "http".to_string(),
             },
+        },
+        IpcResponse::SpeedLimitUpdated {
+            bytes_per_sec: 5 * 1024 * 1024,
         },
         IpcResponse::Error {
             code: 404,

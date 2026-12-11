@@ -187,6 +187,7 @@ async fn test_host_response_serialization() {
         status: TaskState::Active,
         speed_bps: 100_000,
         progress_percent: 50.0,
+        protocol: "http".into(),
     };
     let status_resp = HostResponse::task_status(summary);
     let json = serde_json::to_string(&status_resp).unwrap();
@@ -243,6 +244,7 @@ async fn test_mock_loopback_relay() {
                             status: TaskState::Active,
                             speed_bps: 200_000,
                             progress_percent: 50.0,
+                            protocol: "http".into(),
                         };
                         let resp = IpcResponse::TaskDetail { task: summary };
                         let resp_frame = encode_response(&resp, corr_id).expect("encode response");

@@ -404,3 +404,53 @@ async fn test_ipc_cancel_remove_and_readd_does_not_resurrect_task() {
     let _ = stop_tx.send(());
     engine.shutdown().await.expect("daemon shutdown failed");
 }
+
+#[tokio::test]
+async fn test_daemon_ipc_set_speed_limit_updates_limiter() {
+    let temp_dir = TempDirGuard::new("ipc_speed_limit");
+    let unique_endpoint = endpoint_with_name(&format!(
+        "ft_daemon_test_limit_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    let config = DaemonConfig::new(&temp_dir.path).with_endpoint(&unique_endpoint);
+    let engine = DaemonEngine::start(config)
+        .await
+        .expect("DaemonEngine::start failed");
+
+    let mut client = IpcClient::connect(&unique_endpoint)
+        .await
+        .expect("IpcClient::connect failed");
+
+    let limit = 5 * 1024 * 1024;
+    let resp = send_ipc_request(
+        &mut client,
+        &IpcRequest::SetSpeedLimit {
+            bytes_per_sec: limit,
+        },
+        10,
+    )
+    .await;
+    assert_eq!(
+        resp,
+        IpcResponse::SpeedLimitUpdated {
+            bytes_per_sec: limit
+        }
+    );
+    assert_eq!(engine.limiter.current_rate_limit(), limit);
+
+    let reset = send_ipc_request(
+        &mut client,
+        &IpcRequest::SetSpeedLimit { bytes_per_sec: 0 },
+        11,
+    )
+    .await;
+    assert_eq!(reset, IpcResponse::SpeedLimitUpdated { bytes_per_sec: 0 });
+    assert!(engine.limiter.is_unlimited());
+
+    engine.shutdown().await.expect("daemon shutdown failed");
+}

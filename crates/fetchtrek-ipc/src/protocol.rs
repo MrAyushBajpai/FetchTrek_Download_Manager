@@ -18,6 +18,8 @@ pub const OP_LIST_TASKS_REQ: u16 = 0x0050;
 pub const OP_LIST_TASKS_RESP: u16 = 0x0051;
 pub const OP_QUERY_TASK_REQ: u16 = 0x0060;
 pub const OP_QUERY_TASK_RESP: u16 = 0x0061;
+pub const OP_SET_SPEED_LIMIT_REQ: u16 = 0x0070;
+pub const OP_SET_SPEED_LIMIT_RESP: u16 = 0x0071;
 pub const OP_ERROR_RESP: u16 = 0x00FF;
 pub const OP_TELEMETRY_EVENT: u16 = 0x0100;
 
@@ -36,6 +38,8 @@ pub struct TaskSummary {
     pub status: TaskState,
     pub speed_bps: u64,
     pub progress_percent: f32,
+    #[serde(default)]
+    pub protocol: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,6 +75,9 @@ pub enum IpcRequest {
     QueryTask {
         task_id: i64,
     },
+    SetSpeedLimit {
+        bytes_per_sec: u64,
+    },
 }
 
 impl IpcRequest {
@@ -83,6 +90,7 @@ impl IpcRequest {
             Self::CancelTask { .. } => OP_CANCEL_TASK_REQ,
             Self::ListTasks { .. } => OP_LIST_TASKS_REQ,
             Self::QueryTask { .. } => OP_QUERY_TASK_REQ,
+            Self::SetSpeedLimit { .. } => OP_SET_SPEED_LIMIT_REQ,
         }
     }
 }
@@ -95,6 +103,7 @@ pub enum IpcResponse {
     TaskCancelled { task_id: i64 },
     TaskList { tasks: Vec<TaskSummary> },
     TaskDetail { task: TaskSummary },
+    SpeedLimitUpdated { bytes_per_sec: u64 },
     Error { code: u32, message: String },
 }
 
@@ -107,6 +116,7 @@ impl IpcResponse {
             Self::TaskCancelled { .. } => OP_CANCEL_TASK_RESP,
             Self::TaskList { .. } => OP_LIST_TASKS_RESP,
             Self::TaskDetail { .. } => OP_QUERY_TASK_RESP,
+            Self::SpeedLimitUpdated { .. } => OP_SET_SPEED_LIMIT_RESP,
             Self::Error { .. } => OP_ERROR_RESP,
         }
     }

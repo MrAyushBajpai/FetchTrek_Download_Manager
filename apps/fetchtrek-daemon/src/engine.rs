@@ -487,6 +487,10 @@ async fn dispatch_ipc_frame(engine: &DaemonEngine, frame: &IpcFrame) -> IpcFrame
                 ),
             }
         }
+        Ok((IpcRequest::SetSpeedLimit { bytes_per_sec }, corr)) => {
+            engine.limiter.set_rate_limit(bytes_per_sec);
+            (IpcResponse::SpeedLimitUpdated { bytes_per_sec }, corr)
+        }
         Err(_) if frame.header.message_id == OP_PING => (IpcResponse::Pong, correlation_id),
         Err(e) => (
             IpcResponse::Error {
@@ -523,5 +527,6 @@ fn task_record_to_summary(t: TaskRecord) -> TaskSummary {
         status: t.status,
         speed_bps: 0,
         progress_percent,
+        protocol: t.protocol,
     }
 }
