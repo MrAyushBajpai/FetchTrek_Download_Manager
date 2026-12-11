@@ -1,5 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { DesignTokens } from "tokens.slint";
+import { VectorIcon } from "icons.slint";
 import { SmoothProgressBar } from "progress_bar.slint";
 import { StatusPill, TaskDisplayStatus } from "status_pill.slint";
 
@@ -17,56 +18,93 @@ export struct TaskRowData {
 }
 
 component RowActionButton inherits Rectangle {
-    in property <string> icon;
+    in property <string> icon_name;
     in property <color> icon_color: DesignTokens.text-secondary;
+    in property <bool> is-danger: false;
+    in property <string> a11y-label: "";
     callback clicked();
 
-    width: 24px;
-    height: 24px;
-    border-radius: 4px;
+    width: 30px;
+    height: 30px;
+    border-radius: 6px;
+    border-width: btn_focus.has-focus ? 2px : 0px;
+    border-color: DesignTokens.border-focus;
     background: btn_touch.pressed ? DesignTokens.surface-inset :
-                btn_touch.has-hover ? DesignTokens.surface-hover : #00000000;
+                btn_touch.has-hover ? DesignTokens.surface-hover : transparent;
 
-    btn_touch := TouchArea {
-        clicked => { root.clicked(); }
+    btn_focus := FocusScope {
+        accessible-role: button;
+        accessible-label: root.a11y-label;
+        accessible-action-default => { root.clicked(); }
+
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+
+        btn_touch := TouchArea {
+            clicked => { root.clicked(); }
+        }
     }
 
-    Text {
-        text: root.icon;
-        font-size: 11px;
-        font-family: "Segoe UI Symbol";
-        font-weight: 700;
-        color: btn_touch.has-hover ? (root.icon == "✕" ? DesignTokens.status-red : DesignTokens.text-primary) : root.icon_color;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    VectorIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: root.icon_name;
+        icon_color: btn_touch.has-hover ? (root.is-danger ? DesignTokens.status-red : DesignTokens.text-primary) : root.icon_color;
+        icon_size: 13px;
+        stroke_width: 2.0;
     }
 }
 
 component TaskTableRow inherits Rectangle {
     in property <TaskRowData> data;
-    callback select_clicked();
+    in property <bool> is_focused_row: false;
+    callback row_focused();
+    callback checkbox_toggled();
     callback toggle_pause_resume();
     callback open_folder();
     callback delete_clicked();
 
-    height: 38px;
-    background: root.data.is_selected ? DesignTokens.surface-selected :
+    height: 46px;
+    background: (root.data.is_selected || root.is_focused_row) ? DesignTokens.surface-selected :
                 row_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
 
     animate background {
-        duration: 80ms;
+        duration: DesignTokens.anim_fast;
         easing: ease-out;
     }
 
     row_touch := TouchArea {
-        clicked => { root.select_clicked(); }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                if event.modifiers.control {
+                    root.checkbox_toggled();
+                } else {
+                    root.row_focused();
+                }
+            }
+        }
+    }
+
+    // Active row focus accent rail (distinct from batch checkbox)
+    if root.is_focused_row : Rectangle {
+        x: 0px;
+        y: 6px;
+        width: 3px;
+        height: parent.height - 12px;
+        border-radius: 1.5px;
+        background: DesignTokens.primary-blue;
     }
 
     // Bottom hairline divider
     Rectangle {
         y: parent.height - 1px;
         height: 1px;
-        background: root.data.is_selected ? DesignTokens.border-selected : DesignTokens.border-hairline;
+        background: root.is_focused_row ? DesignTokens.border-selected.with-alpha(0.45) : DesignTokens.border-hairline;
     }
 
     HorizontalLayout {
@@ -74,67 +112,88 @@ component TaskTableRow inherits Rectangle {
         padding-right: 12px;
         spacing: 8px;
 
-        // 1. Select Checkbox (32px)
-        VerticalLayout {
-            alignment: center;
-            Rectangle {
-                width: 32px;
-                height: 16px;
+        // 1. Batch Selection Checkbox (38px comfortable hit target)
+        Rectangle {
+            width: 38px;
+            height: parent.height;
 
-                Rectangle {
-                    width: 16px;
-                    height: 16px;
-                    border-radius: 3px;
-                    border-width: 1px;
-                    border-color: root.data.is_selected ? DesignTokens.primary-blue : DesignTokens.border-focus;
-                    background: root.data.is_selected ? DesignTokens.primary-blue : DesignTokens.surface-input;
+            check_focus := FocusScope {
+                accessible-role: checkbox;
+                accessible-label: "Select " + root.data.filename;
+                accessible-checked: root.data.is_selected;
+                accessible-action-default => { root.checkbox_toggled(); }
 
-                    if root.data.is_selected : Text {
-                        text: "✓";
-                        font-size: 11px;
-                        font-weight: 800;
-                        color: #ffffff;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                key-pressed(event) => {
+                    if event.text == " " || event.text == Key.Return {
+                        root.checkbox_toggled();
+                        return accept;
                     }
+                    reject
                 }
 
-                TouchArea {
-                    clicked => { root.select_clicked(); }
+                check_touch := TouchArea {
+                    clicked => { root.checkbox_toggled(); }
+                }
+            }
+
+            Rectangle {
+                x: 4px;
+                y: (parent.height - self.height) / 2;
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                border-width: check_focus.has-focus ? 2px : 1px;
+                border-color: check_focus.has-focus ? DesignTokens.border-focus :
+                              root.data.is_selected ? DesignTokens.accent-fill : DesignTokens.border-control;
+                background: root.data.is_selected ? DesignTokens.accent-fill : DesignTokens.surface-input;
+
+                if root.data.is_selected : VectorIcon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    name: "check";
+                    icon_color: DesignTokens.text-on-accent;
+                    icon_size: 12px;
+                    stroke_width: 2.5;
                 }
             }
         }
 
-        // 2. Filename & Type Icon (flex 1.0, min-width 220px)
+        // 2. Filename & File Type Badge
         HorizontalLayout {
             horizontal-stretch: 1.0;
-            min-width: 220px;
-            spacing: 8px;
+            min-width: 210px;
+            spacing: 10px;
 
             VerticalLayout {
                 alignment: center;
                 Rectangle {
-                    width: 28px;
-                    height: 18px;
-                    border-radius: 3px;
+                    min-width: 36px;
+                    height: 22px;
+                    border-radius: 4px;
                     background: DesignTokens.surface-inset;
                     border-width: 1px;
                     border-color: DesignTokens.border-hairline;
 
-                    Text {
-                        text: root.data.file_type;
-                        font-size: 8px;
-                        font-weight: 700;
-                        color: DesignTokens.text-secondary;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    HorizontalLayout {
+                        padding-left: 5px;
+                        padding-right: 5px;
+                        alignment: center;
+                        Text {
+                            text: root.data.file_type;
+                            font-size: 11px;
+                            font-family: DesignTokens.font-mono;
+                            font-weight: 700;
+                            color: DesignTokens.text-secondary;
+                            vertical-alignment: center;
+                        }
                     }
                 }
             }
 
             Text {
                 text: root.data.filename;
-                font-size: 12px;
+                font-size: 13px;
+                font-family: DesignTokens.font-sans;
                 font-weight: 600;
                 color: DesignTokens.text-primary;
                 overflow: elide;
@@ -142,23 +201,23 @@ component TaskTableRow inherits Rectangle {
             }
         }
 
-        // 3. Total Size (90px, right-aligned)
+        // 3. Total Size (92px, right-aligned)
         Rectangle {
-            width: 90px;
+            width: 92px;
 
             Text {
                 text: root.data.total_size_formatted;
-                font-size: 11px;
-                font-family: "monospace";
+                font-size: 12px;
+                font-family: DesignTokens.font-mono;
                 color: DesignTokens.text-secondary;
                 horizontal-alignment: end;
                 vertical-alignment: center;
             }
         }
 
-        // 4. Progress Bar & Percent (200px: flexible bar + 48px monospace label)
+        // 4. Progress Bar & Percent (204px)
         HorizontalLayout {
-            width: 200px;
+            width: 204px;
             spacing: 10px;
 
             VerticalLayout {
@@ -166,27 +225,29 @@ component TaskTableRow inherits Rectangle {
                 alignment: center;
                 SmoothProgressBar {
                     progress: root.data.progress;
+                    is-paused: root.data.status == TaskDisplayStatus.Paused;
+                    is-failed: root.data.status == TaskDisplayStatus.Failed;
                     fill-color: root.data.status == TaskDisplayStatus.Completed ? DesignTokens.status-green :
                                 root.data.status == TaskDisplayStatus.Paused ? DesignTokens.status-yellow :
                                 root.data.status == TaskDisplayStatus.Failed ? DesignTokens.status-red :
-                                DesignTokens.primary-blue;
+                                DesignTokens.accent-fill;
                 }
             }
 
             Text {
-                width: 48px;
+                width: 50px;
                 text: root.data.progress_percent_formatted;
-                font-size: 11px;
-                font-family: "monospace";
+                font-size: 12px;
+                font-family: DesignTokens.font-mono;
                 color: DesignTokens.text-primary;
                 horizontal-alignment: end;
                 vertical-alignment: center;
             }
         }
 
-        // 5. Status Pill (115px, centered)
+        // 5. Status Pill (132px, centered)
         HorizontalLayout {
-            width: 115px;
+            width: 132px;
             alignment: center;
 
             VerticalLayout {
@@ -197,55 +258,70 @@ component TaskTableRow inherits Rectangle {
             }
         }
 
-        // 6. Speed (95px, right-aligned)
+        // 6. Speed (96px, right-aligned)
         Rectangle {
-            width: 95px;
+            width: 96px;
 
             Text {
                 text: root.data.speed_formatted;
-                font-size: 11px;
-                font-family: "monospace";
+                font-size: 12px;
+                font-family: DesignTokens.font-mono;
                 color: root.data.speed_formatted == "--" ? DesignTokens.text-muted : DesignTokens.primary-blue;
                 horizontal-alignment: end;
                 vertical-alignment: center;
             }
         }
 
-        // 7. ETA (85px, right-aligned)
+        // 7. ETA (84px, right-aligned)
         Rectangle {
-            width: 85px;
+            width: 84px;
 
             Text {
                 text: root.data.eta_formatted;
-                font-size: 11px;
-                font-family: "monospace";
+                font-size: 12px;
+                font-family: DesignTokens.font-mono;
                 color: root.data.eta_formatted == "--:--:--" ? DesignTokens.text-muted : DesignTokens.text-secondary;
                 horizontal-alignment: end;
                 vertical-alignment: center;
             }
         }
 
-        // 8. Row Actions (100px, centered)
+        // 8. Row Actions (104px, fixed 3-slot alignment across all statuses)
         HorizontalLayout {
-            width: 100px;
+            width: 104px;
             alignment: center;
-            spacing: 6px;
+            spacing: 4px;
 
-            RowActionButton {
-                icon: root.data.status == TaskDisplayStatus.Downloading ? "❚❚" : "▶";
-                icon_color: root.data.status == TaskDisplayStatus.Downloading ? DesignTokens.status-yellow : DesignTokens.primary-blue;
+            if root.data.status != TaskDisplayStatus.Completed : RowActionButton {
+                icon_name: root.data.status == TaskDisplayStatus.Downloading ? "pause" :
+                           root.data.status == TaskDisplayStatus.Failed ? "retry" : "play";
+                icon_color: root.data.status == TaskDisplayStatus.Downloading ? DesignTokens.status-yellow :
+                            root.data.status == TaskDisplayStatus.Failed ? DesignTokens.status-red :
+                            DesignTokens.primary-blue;
+                a11y-label: root.data.status == TaskDisplayStatus.Downloading ? ("Pause " + root.data.filename) :
+                            root.data.status == TaskDisplayStatus.Failed ? ("Retry " + root.data.filename) :
+                            ("Resume " + root.data.filename);
                 clicked => { root.toggle_pause_resume(); }
             }
 
+            if root.data.status == TaskDisplayStatus.Completed : Rectangle {
+                width: 30px;
+                height: 30px;
+                background: transparent;
+            }
+
             RowActionButton {
-                icon: "⌕";
+                icon_name: "folder";
                 icon_color: DesignTokens.text-secondary;
+                a11y-label: "Reveal " + root.data.filename + " in folder";
                 clicked => { root.open_folder(); }
             }
 
             RowActionButton {
-                icon: "✕";
+                icon_name: "trash";
                 icon_color: DesignTokens.text-muted;
+                is-danger: true;
+                a11y-label: "Remove " + root.data.filename;
                 clicked => { root.delete_clicked(); }
             }
         }
@@ -255,7 +331,12 @@ component TaskTableRow inherits Rectangle {
 export component TaskTable inherits Rectangle {
     in-out property <[TaskRowData]> tasks;
     in property <int> selected_count: 0;
+    in property <int> total_task_count: 0;
+    in property <string> active_category: "All Tasks";
+    in property <string> search_query: "";
+    in property <string> focused_task_id: "";
 
+    callback row_focused(string);
     callback row_selected(string);
     callback row_toggle_pause_resume(string);
     callback row_open_folder(string);
@@ -264,13 +345,15 @@ export component TaskTable inherits Rectangle {
     callback batch_pause_clicked();
     callback batch_delete_clicked();
     callback deselect_all_clicked();
+    callback empty_add_clicked();
+    callback empty_clear_filters_clicked();
 
     background: DesignTokens.surface-void;
 
     VerticalLayout {
-        // Dynamic Batch Action Bar
+        // Dynamic Batch Action Bar (appears only when checkboxes are checked)
         if root.selected_count > 0 : Rectangle {
-            height: 40px;
+            height: 44px;
             background: DesignTokens.surface-selected;
 
             Rectangle {
@@ -288,36 +371,48 @@ export component TaskTable inherits Rectangle {
                 VerticalLayout {
                     alignment: center;
                     HorizontalLayout {
-                        spacing: 12px;
+                        spacing: 10px;
 
                         Text {
-                            text: root.selected_count + " items selected";
+                            text: root.selected_count + (root.selected_count == 1 ? " item selected" : " items selected");
                             font-size: 12px;
+                            font-family: DesignTokens.font-sans;
                             font-weight: 700;
                             color: DesignTokens.text-primary;
                             vertical-alignment: center;
                         }
 
                         Rectangle {
-                            height: 26px;
-                            border-radius: 4px;
-                            background: DesignTokens.surface-hover;
+                            height: 28px;
+                            border-radius: 6px;
+                            background: DesignTokens.surface-card;
                             border-width: 1px;
-                            border-color: DesignTokens.border-hairline;
+                            border-color: DesignTokens.border-control;
 
                             TouchArea {
+                                accessible-role: button;
+                                accessible-label: "Resume selected tasks";
                                 clicked => { root.batch_resume_clicked(); }
                             }
 
                             HorizontalLayout {
-                                padding-left: 8px;
-                                padding-right: 8px;
-                                spacing: 4px;
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 5px;
                                 alignment: center;
 
+                                VerticalLayout {
+                                    alignment: center;
+                                    VectorIcon {
+                                        name: "play";
+                                        icon_color: DesignTokens.primary-blue;
+                                        icon_size: 11px;
+                                    }
+                                }
+
                                 Text {
-                                    text: "▶ Resume";
-                                    font-size: 11px;
+                                    text: "Resume";
+                                    font-size: 12px;
                                     font-weight: 600;
                                     color: DesignTokens.primary-blue;
                                     vertical-alignment: center;
@@ -326,25 +421,36 @@ export component TaskTable inherits Rectangle {
                         }
 
                         Rectangle {
-                            height: 26px;
-                            border-radius: 4px;
-                            background: DesignTokens.surface-hover;
+                            height: 28px;
+                            border-radius: 6px;
+                            background: DesignTokens.surface-card;
                             border-width: 1px;
-                            border-color: DesignTokens.border-hairline;
+                            border-color: DesignTokens.border-control;
 
                             TouchArea {
+                                accessible-role: button;
+                                accessible-label: "Pause selected tasks";
                                 clicked => { root.batch_pause_clicked(); }
                             }
 
                             HorizontalLayout {
-                                padding-left: 8px;
-                                padding-right: 8px;
-                                spacing: 4px;
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 5px;
                                 alignment: center;
 
+                                VerticalLayout {
+                                    alignment: center;
+                                    VectorIcon {
+                                        name: "pause";
+                                        icon_color: DesignTokens.status-yellow;
+                                        icon_size: 11px;
+                                    }
+                                }
+
                                 Text {
-                                    text: "❚❚ Pause";
-                                    font-size: 11px;
+                                    text: "Pause";
+                                    font-size: 12px;
                                     font-weight: 600;
                                     color: DesignTokens.status-yellow;
                                     vertical-alignment: center;
@@ -353,25 +459,36 @@ export component TaskTable inherits Rectangle {
                         }
 
                         Rectangle {
-                            height: 26px;
-                            border-radius: 4px;
-                            background: DesignTokens.status-red.with-alpha(0.15);
+                            height: 28px;
+                            border-radius: 6px;
+                            background: DesignTokens.status-red.with-alpha(DesignTokens.is_light ? 0.10 : 0.16);
                             border-width: 1px;
-                            border-color: DesignTokens.status-red.with-alpha(0.3);
+                            border-color: DesignTokens.status-red.with-alpha(0.42);
 
                             TouchArea {
+                                accessible-role: button;
+                                accessible-label: "Remove selected tasks";
                                 clicked => { root.batch_delete_clicked(); }
                             }
 
                             HorizontalLayout {
-                                padding-left: 8px;
-                                padding-right: 8px;
-                                spacing: 4px;
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 5px;
                                 alignment: center;
 
+                                VerticalLayout {
+                                    alignment: center;
+                                    VectorIcon {
+                                        name: "trash";
+                                        icon_color: DesignTokens.status-red;
+                                        icon_size: 12px;
+                                    }
+                                }
+
                                 Text {
-                                    text: "✕ Remove";
-                                    font-size: 11px;
+                                    text: "Remove";
+                                    font-size: 12px;
                                     font-weight: 600;
                                     color: DesignTokens.status-red;
                                     vertical-alignment: center;
@@ -384,25 +501,27 @@ export component TaskTable inherits Rectangle {
                 VerticalLayout {
                     alignment: center;
                     Rectangle {
-                        height: 26px;
-                        border-radius: 4px;
+                        height: 28px;
+                        border-radius: 6px;
                         background: DesignTokens.surface-card;
                         border-width: 1px;
-                        border-color: DesignTokens.border-hairline;
+                        border-color: DesignTokens.border-control;
 
                         TouchArea {
+                            accessible-role: button;
+                            accessible-label: "Deselect all tasks";
                             clicked => { root.deselect_all_clicked(); }
                         }
 
                         HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
+                            padding-left: 10px;
+                            padding-right: 10px;
                             alignment: center;
 
                             Text {
                                 text: "Deselect All";
-                                font-size: 11px;
-                                font-weight: 500;
+                                font-size: 12px;
+                                font-weight: 600;
                                 color: DesignTokens.text-secondary;
                                 vertical-alignment: center;
                             }
@@ -412,9 +531,9 @@ export component TaskTable inherits Rectangle {
             }
         }
 
-        // Table Column Header (34px)
+        // Fixed Column Header Strip (36px)
         Rectangle {
-            height: 34px;
+            height: 36px;
             background: DesignTokens.surface-table-header;
 
             Rectangle {
@@ -428,125 +547,231 @@ export component TaskTable inherits Rectangle {
                 padding-right: 12px;
                 spacing: 8px;
 
-                // Col 1: # (32px)
-                Rectangle {
-                    width: 32px;
-                    Text {
-                        text: "#";
-                        font-size: 10px;
-                        font-weight: 700;
-                        color: DesignTokens.text-muted;
-                        vertical-alignment: center;
-                    }
+                Text {
+                    width: 38px;
+                    text: "";
                 }
 
-                // Col 2: FILENAME (flex 1.0, min-width 220px)
-                HorizontalLayout {
+                Text {
                     horizontal-stretch: 1.0;
-                    min-width: 220px;
-                    Text {
-                        text: "FILENAME";
-                        font-size: 10px;
-                        font-weight: 700;
-                        letter-spacing: 0.5px;
-                        color: DesignTokens.text-muted;
-                        vertical-alignment: center;
-                    }
+                    min-width: 210px;
+                    text: "FILENAME";
+                    font-size: 11px;
+                    font-weight: 700;
+                    letter-spacing: 0.5px;
+                    color: DesignTokens.text-muted;
+                    vertical-alignment: center;
                 }
 
-                // Col 3: TOTAL SIZE (90px, right-aligned)
-                Rectangle {
-                    width: 90px;
-                    Text {
-                        text: "TOTAL SIZE";
-                        font-size: 10px;
-                        font-weight: 700;
-                        letter-spacing: 0.5px;
-                        color: DesignTokens.text-muted;
-                        horizontal-alignment: end;
-                        vertical-alignment: center;
-                    }
+                Text {
+                    width: 92px;
+                    text: "SIZE";
+                    font-size: 11px;
+                    font-weight: 700;
+                    letter-spacing: 0.5px;
+                    color: DesignTokens.text-muted;
+                    horizontal-alignment: end;
+                    vertical-alignment: center;
                 }
 
-                // Col 4: PROGRESS (200px)
                 Rectangle {
-                    width: 200px;
+                    width: 204px;
+                    height: parent.height;
+
                     Text {
+                        x: 12px;
+                        width: parent.width - 12px;
+                        height: parent.height;
                         text: "PROGRESS";
-                        font-size: 10px;
+                        font-size: 11px;
                         font-weight: 700;
                         letter-spacing: 0.5px;
                         color: DesignTokens.text-muted;
+                        horizontal-alignment: left;
                         vertical-alignment: center;
                     }
                 }
 
-                // Col 5: STATUS (115px, centered)
-                Rectangle {
-                    width: 115px;
-                    Text {
-                        text: "STATUS";
-                        font-size: 10px;
-                        font-weight: 700;
-                        letter-spacing: 0.5px;
-                        color: DesignTokens.text-muted;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                Text {
+                    width: 132px;
+                    text: "STATUS";
+                    font-size: 11px;
+                    font-weight: 700;
+                    letter-spacing: 0.5px;
+                    color: DesignTokens.text-muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
                 }
 
-                // Col 6: SPEED (95px, right-aligned)
-                Rectangle {
-                    width: 95px;
-                    Text {
-                        text: "SPEED";
-                        font-size: 10px;
-                        font-weight: 700;
-                        letter-spacing: 0.5px;
-                        color: DesignTokens.text-muted;
-                        horizontal-alignment: end;
-                        vertical-alignment: center;
-                    }
+                Text {
+                    width: 96px;
+                    text: "SPEED";
+                    font-size: 11px;
+                    font-weight: 700;
+                    letter-spacing: 0.5px;
+                    color: DesignTokens.text-muted;
+                    horizontal-alignment: end;
+                    vertical-alignment: center;
                 }
 
-                // Col 7: ETA (85px, right-aligned)
-                Rectangle {
-                    width: 85px;
-                    Text {
-                        text: "ETA";
-                        font-size: 10px;
-                        font-weight: 700;
-                        letter-spacing: 0.5px;
-                        color: DesignTokens.text-muted;
-                        horizontal-alignment: end;
-                        vertical-alignment: center;
-                    }
+                Text {
+                    width: 84px;
+                    text: "ETA";
+                    font-size: 11px;
+                    font-weight: 700;
+                    letter-spacing: 0.5px;
+                    color: DesignTokens.text-muted;
+                    horizontal-alignment: end;
+                    vertical-alignment: center;
                 }
 
-                // Col 8: ACTIONS (100px, centered)
-                Rectangle {
-                    width: 100px;
-                    Text {
-                        text: "ACTIONS";
-                        font-size: 10px;
-                        font-weight: 700;
-                        letter-spacing: 0.5px;
-                        color: DesignTokens.text-muted;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                Text {
+                    width: 104px;
+                    text: "ACTIONS";
+                    font-size: 11px;
+                    font-weight: 700;
+                    letter-spacing: 0.5px;
+                    color: DesignTokens.text-muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
                 }
             }
         }
 
-        // Virtualized Task Table Rows
-        ListView {
-            for task in root.tasks : TaskTableRow {
-                data: task;
-                select_clicked => { root.row_selected(task.id); }
-                toggle_pause_resume => { root.row_toggle_pause_resume(task.id); }
-                open_folder => { root.row_open_folder(task.id); }
-                delete_clicked => { root.row_delete(task.id); }
+        // Virtualized Task List or Context-Aware Empty State
+        if root.tasks.length > 0 : ListView {
+            vertical-stretch: 1.0;
+
+            for item in root.tasks : TaskTableRow {
+                data: item;
+                is_focused_row: item.id == root.focused_task_id;
+                row_focused => { root.row_focused(item.id); }
+                checkbox_toggled => { root.row_selected(item.id); }
+                toggle_pause_resume => { root.row_toggle_pause_resume(item.id); }
+                open_folder => { root.row_open_folder(item.id); }
+                delete_clicked => { root.row_delete(item.id); }
+            }
+        }
+
+        if root.tasks.length == 0 : Rectangle {
+            vertical-stretch: 1.0;
+            background: DesignTokens.surface-void;
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 48px;
+                        height: 48px;
+                        border-radius: 12px;
+                        background: DesignTokens.surface-card;
+                        border-width: 1px;
+                        border-color: DesignTokens.border-hairline;
+
+                        VectorIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            name: root.total_task_count == 0 ? "download" : "search";
+                            icon_color: DesignTokens.primary-blue;
+                            icon_size: 22px;
+                            stroke_width: 1.9;
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.total_task_count == 0 ? "No downloads yet" :
+                          root.search_query != "" ? ("No downloads match \"" + root.search_query + "\"") :
+                          ("No downloads in " + root.active_category);
+                    font-size: 15px;
+                    font-family: DesignTokens.font-sans;
+                    font-weight: 700;
+                    color: DesignTokens.text-primary;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: root.total_task_count == 0
+                          ? "Add a direct URL, magnet link, .torrent file, or batch list to get started (Ctrl+N)."
+                          : "Try clearing the active filter or search query to see your other downloads.";
+                    font-size: 12px;
+                    font-family: DesignTokens.font-sans;
+                    color: DesignTokens.text-secondary;
+                    horizontal-alignment: center;
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    padding-top: 4px;
+
+                    if root.total_task_count == 0 : Rectangle {
+                        height: 36px;
+                        border-radius: 8px;
+                        background: empty_add_touch.has-hover ? DesignTokens.accent-fill-hover : DesignTokens.accent-fill;
+
+                        empty_add_touch := TouchArea {
+                            accessible-role: button;
+                            accessible-label: "Add your first download";
+                            clicked => { root.empty_add_clicked(); }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            spacing: 6px;
+                            alignment: center;
+
+                            VerticalLayout {
+                                alignment: center;
+                                VectorIcon {
+                                    name: "plus";
+                                    icon_color: DesignTokens.text-on-accent;
+                                    icon_size: 14px;
+                                    stroke_width: 2.2;
+                                }
+                            }
+
+                            Text {
+                                text: "Add Download";
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: DesignTokens.text-on-accent;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    if root.total_task_count > 0 : Rectangle {
+                        height: 34px;
+                        border-radius: 7px;
+                        background: reset_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
+                        border-width: 1px;
+                        border-color: DesignTokens.border-control;
+
+                        reset_touch := TouchArea {
+                            accessible-role: button;
+                            accessible-label: "Show all tasks";
+                            clicked => { root.empty_clear_filters_clicked(); }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            alignment: center;
+
+                            Text {
+                                text: "Show All Tasks";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: DesignTokens.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
             }
         }
     }

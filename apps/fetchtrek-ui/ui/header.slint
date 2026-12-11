@@ -1,21 +1,54 @@
 import { DesignTokens } from "tokens.slint";
+import { VectorIcon } from "icons.slint";
 
 export component HeaderButton inherits Rectangle {
     in property <string> text;
     in property <string> icon: "";
     in property <bool> is-primary: false;
+    in property <string> a11y-label: "";
     callback clicked();
 
-    height: 32px;
-    border-radius: 6px;
+    height: 34px;
+    border-radius: 7px;
     border-width: root.is-primary ? 0px : 1px;
-    border-color: DesignTokens.border-hairline;
-    background: touch.pressed ? (root.is-primary ? DesignTokens.primary-blue.darker(0.2) : DesignTokens.surface-hover.darker(0.1)) :
-                touch.has-hover ? (root.is-primary ? DesignTokens.primary-blue-hover : DesignTokens.surface-hover) :
-                (root.is-primary ? DesignTokens.primary-blue : DesignTokens.surface-card);
+    border-color: focus_scope.has-focus ? DesignTokens.border-focus :
+                  touch.has-hover ? DesignTokens.border-control : DesignTokens.border-hairline;
+    background: touch.pressed ? (root.is-primary ? DesignTokens.accent-fill-hover : DesignTokens.surface-inset) :
+                touch.has-hover ? (root.is-primary ? DesignTokens.accent-fill-hover : DesignTokens.surface-hover) :
+                (root.is-primary ? DesignTokens.accent-fill : DesignTokens.surface-card);
 
-    touch := TouchArea {
-        clicked => { root.clicked(); }
+    animate background {
+        duration: DesignTokens.anim_fast;
+        easing: ease-out;
+    }
+
+    // Outer WCAG keyboard focus ring
+    if focus_scope.has-focus : Rectangle {
+        x: -2px;
+        y: -2px;
+        width: parent.width + 4px;
+        height: parent.height + 4px;
+        border-radius: 9px;
+        border-width: 2px;
+        border-color: DesignTokens.border-focus;
+    }
+
+    focus_scope := FocusScope {
+        accessible-role: button;
+        accessible-label: root.a11y-label != "" ? root.a11y-label : root.text;
+        accessible-action-default => { root.clicked(); }
+
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+        }
     }
 
     HorizontalLayout {
@@ -24,30 +57,34 @@ export component HeaderButton inherits Rectangle {
         spacing: 6px;
         alignment: center;
 
-        if root.icon != "" : Text {
-            text: root.icon;
-            font-size: 11px;
-            font-weight: 700;
-            color: root.is-primary ? #ffffff : DesignTokens.text-primary;
-            vertical-alignment: center;
+        if root.icon != "" : VerticalLayout {
+            alignment: center;
+            VectorIcon {
+                name: root.icon;
+                icon_color: root.is-primary ? DesignTokens.text-on-accent : DesignTokens.text-primary;
+                icon_size: 13px;
+                stroke_width: 2.0;
+            }
         }
 
         Text {
             text: root.text;
             font-size: 12px;
-            font-weight: root.is-primary ? 700 : 600;
-            color: root.is-primary ? #ffffff : DesignTokens.text-primary;
+            font-family: DesignTokens.font-sans;
+            font-weight: 600;
+            color: root.is-primary ? DesignTokens.text-on-accent : DesignTokens.text-primary;
             vertical-alignment: center;
         }
     }
 }
 
 export component HeaderBar inherits Rectangle {
-    height: 52px;
+    height: 56px;
     background: DesignTokens.surface-sidebar;
 
     in-out property <string> search_text: "";
     in-out property <bool> is_throttled: false;
+    in property <int> active_speed_limit_mb: 0;
 
     callback add_download_clicked();
     callback resume_all_clicked();
@@ -56,7 +93,11 @@ export component HeaderBar inherits Rectangle {
     callback search_query_changed(string);
     callback toggle_speed_limiter();
 
-    // Bottom border divider
+    public function focus-search() {
+        search_input.focus();
+    }
+
+    // Bottom hairline divider
     Rectangle {
         y: parent.height - 1px;
         height: 1px;
@@ -77,18 +118,18 @@ export component HeaderBar inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    border-radius: 6px;
-                    background: DesignTokens.primary-blue;
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 7px;
+                    background: DesignTokens.accent-fill;
 
-                    Text {
-                        text: "↓";
-                        font-size: 16px;
-                        font-weight: 800;
-                        color: #ffffff;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    VectorIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        name: "download";
+                        icon_color: DesignTokens.text-on-accent;
+                        icon_size: 16px;
+                        stroke_width: 2.2;
                     }
                 }
             }
@@ -98,6 +139,7 @@ export component HeaderBar inherits Rectangle {
                 Text {
                     text: "FetchTrek";
                     font-size: 15px;
+                    font-family: DesignTokens.font-sans;
                     font-weight: 700;
                     color: DesignTokens.text-primary;
                     vertical-alignment: center;
@@ -107,21 +149,26 @@ export component HeaderBar inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 Rectangle {
-                    width: 48px;
-                    height: 18px;
-                    border-radius: 4px;
-                    background: DesignTokens.surface-inset;
+                    height: 20px;
+                    border-radius: 5px;
+                    background: DesignTokens.surface-card;
                     border-width: 1px;
                     border-color: DesignTokens.border-hairline;
 
-                    Text {
-                        text: "CORE";
-                        font-size: 9px;
-                        font-weight: 700;
-                        letter-spacing: 0.5px;
-                        color: DesignTokens.text-secondary;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        alignment: center;
+
+                        Text {
+                            text: "CORE";
+                            font-size: 11px;
+                            font-family: DesignTokens.font-sans;
+                            font-weight: 600;
+                            letter-spacing: 0.4px;
+                            color: DesignTokens.text-secondary;
+                            vertical-alignment: center;
+                        }
                     }
                 }
             }
@@ -131,43 +178,87 @@ export component HeaderBar inherits Rectangle {
         VerticalLayout {
             alignment: center;
             Rectangle {
-                width: 380px;
+                width: 360px;
                 height: 34px;
                 background: DesignTokens.surface-input;
-                border-radius: 6px;
-                border-width: 1px;
-                border-color: DesignTokens.border-hairline;
+                border-radius: 7px;
+                border-width: search_input.has-focus ? 2px : 1px;
+                border-color: search_input.has-focus ? DesignTokens.border-focus : DesignTokens.border-control;
 
                 HorizontalLayout {
                     padding-left: 10px;
-                    padding-right: 10px;
+                    padding-right: 8px;
                     spacing: 8px;
 
-                    Text {
-                        text: "⌕";
-                        font-size: 13px;
-                        font-weight: 700;
-                        color: DesignTokens.text-muted;
-                        vertical-alignment: center;
+                    VerticalLayout {
+                        alignment: center;
+                        VectorIcon {
+                            name: "search";
+                            icon_color: DesignTokens.text-muted;
+                            icon_size: 14px;
+                            stroke_width: 1.9;
+                        }
                     }
 
                     Rectangle {
+                        horizontal-stretch: 1.0;
                         clip: true;
 
                         if search_input.text == "" : Text {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
                             text: "Search downloads (Ctrl+F)";
                             font-size: 12px;
+                            font-family: DesignTokens.font-sans;
                             color: DesignTokens.text-muted;
+                            horizontal-alignment: left;
                             vertical-alignment: center;
                         }
 
                         search_input := TextInput {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            text <=> root.search_text;
                             font-size: 12px;
+                            font-family: DesignTokens.font-sans;
                             color: DesignTokens.text-primary;
                             vertical-alignment: center;
+                            accessible-role: text-input;
+                            accessible-label: "Search downloads";
                             edited => {
                                 root.search_text = self.text;
                                 root.search_query_changed(self.text);
+                            }
+                        }
+                    }
+
+                    if root.search_text != "" : VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 22px;
+                            height: 22px;
+                            border-radius: 4px;
+                            background: clear_touch.has-hover ? DesignTokens.surface-hover : transparent;
+
+                            clear_touch := TouchArea {
+                                accessible-role: button;
+                                accessible-label: "Clear search";
+                                clicked => {
+                                    root.search_text = "";
+                                    root.search_query_changed("");
+                                }
+                            }
+
+                            VectorIcon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                name: "close";
+                                icon_color: DesignTokens.text-secondary;
+                                icon_size: 11px;
                             }
                         }
                     }
@@ -184,54 +275,89 @@ export component HeaderBar inherits Rectangle {
                 alignment: end;
 
                 HeaderButton {
-                    text: "+ Add URL";
+                    icon: "plus";
+                    text: "Add URL";
+                    a11y-label: "Add URL or download (Ctrl+N)";
                     is-primary: true;
                     clicked => { root.add_download_clicked(); }
                 }
 
                 HeaderButton {
-                    icon: "▶";
+                    icon: "play";
                     text: "Resume All";
                     clicked => { root.resume_all_clicked(); }
                 }
 
                 HeaderButton {
-                    icon: "❚❚";
+                    icon: "pause";
                     text: "Pause All";
                     clicked => { root.pause_all_clicked(); }
                 }
 
+                // Speed Limiter Toggle (explicit text + icon, never color-only)
                 Rectangle {
-                    height: 32px;
-                    border-radius: 6px;
+                    height: 34px;
+                    border-radius: 7px;
                     border-width: 1px;
-                    border-color: DesignTokens.border-hairline;
-                    background: throttle_touch.pressed ? DesignTokens.surface-hover.darker(0.1) :
+                    border-color: throttle_focus.has-focus ? DesignTokens.border-focus :
+                                  root.is_throttled ? DesignTokens.status-amber.with-alpha(0.55) :
+                                  throttle_touch.has-hover ? DesignTokens.border-control : DesignTokens.border-hairline;
+                    background: root.is_throttled ? DesignTokens.status-amber.with-alpha(DesignTokens.is_light ? 0.12 : 0.16) :
+                                throttle_touch.pressed ? DesignTokens.surface-inset :
                                 throttle_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
 
-                    throttle_touch := TouchArea {
-                        clicked => {
+                    if throttle_focus.has-focus : Rectangle {
+                        x: -2px;
+                        y: -2px;
+                        width: parent.width + 4px;
+                        height: parent.height + 4px;
+                        border-radius: 9px;
+                        border-width: 2px;
+                        border-color: DesignTokens.border-focus;
+                    }
+
+                    throttle_focus := FocusScope {
+                        accessible-role: button;
+                        accessible-label: root.is_throttled ? "Speed limit enabled" : "Speed limit unlimited";
+                        accessible-action-default => {
                             root.is_throttled = !root.is_throttled;
                             root.toggle_speed_limiter();
+                        }
+                        key-pressed(event) => {
+                            if event.text == Key.Return || event.text == " " {
+                                root.is_throttled = !root.is_throttled;
+                                root.toggle_speed_limiter();
+                                return accept;
+                            }
+                            reject
+                        }
+                        throttle_touch := TouchArea {
+                            clicked => {
+                                root.is_throttled = !root.is_throttled;
+                                root.toggle_speed_limiter();
+                            }
                         }
                     }
 
                     HorizontalLayout {
                         padding-left: 10px;
-                        padding-right: 10px;
+                        padding-right: 11px;
                         spacing: 6px;
                         alignment: center;
 
-                        Text {
-                            text: "⚡";
-                            font-size: 11px;
-                            color: root.is_throttled ? DesignTokens.status-amber : DesignTokens.text-primary;
-                            vertical-alignment: center;
+                        VerticalLayout {
+                            alignment: center;
+                            VectorIcon {
+                                name: "lightning";
+                                icon_color: root.is_throttled ? DesignTokens.status-amber : DesignTokens.text-secondary;
+                                icon_size: 13px;
+                            }
                         }
 
                         Text {
-                            text: root.is_throttled ? "Throttled" : "Full Throttle";
+                            text: root.is_throttled ? ("Limit: " + (root.active_speed_limit_mb > 0 ? root.active_speed_limit_mb : 5) + " MB/s") : "Unlimited";
                             font-size: 12px;
+                            font-family: DesignTokens.font-sans;
                             font-weight: 600;
                             color: root.is_throttled ? DesignTokens.status-amber : DesignTokens.text-primary;
                             vertical-alignment: center;
@@ -239,25 +365,49 @@ export component HeaderBar inherits Rectangle {
                     }
                 }
 
+                // Preferences & Settings Button
                 Rectangle {
-                    width: 32px;
-                    height: 32px;
-                    border-radius: 6px;
+                    width: 34px;
+                    height: 34px;
+                    border-radius: 7px;
                     border-width: 1px;
-                    border-color: DesignTokens.border-hairline;
-                    background: settings_touch.pressed ? DesignTokens.surface-hover.darker(0.1) :
+                    border-color: settings_focus.has-focus ? DesignTokens.border-focus :
+                                  settings_touch.has-hover ? DesignTokens.border-control : DesignTokens.border-hairline;
+                    background: settings_touch.pressed ? DesignTokens.surface-inset :
                                 settings_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
 
-                    settings_touch := TouchArea {
-                        clicked => { root.settings_clicked(); }
+                    if settings_focus.has-focus : Rectangle {
+                        x: -2px;
+                        y: -2px;
+                        width: parent.width + 4px;
+                        height: parent.height + 4px;
+                        border-radius: 9px;
+                        border-width: 2px;
+                        border-color: DesignTokens.border-focus;
                     }
 
-                    Text {
-                        text: "⚙";
-                        font-size: 14px;
-                        color: settings_touch.has-hover ? DesignTokens.text-primary : DesignTokens.text-secondary;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    settings_focus := FocusScope {
+                        accessible-role: button;
+                        accessible-label: "Preferences and Settings (Ctrl+Comma)";
+                        accessible-action-default => { root.settings_clicked(); }
+                        key-pressed(event) => {
+                            if event.text == Key.Return || event.text == " " {
+                                root.settings_clicked();
+                                return accept;
+                            }
+                            reject
+                        }
+                        settings_touch := TouchArea {
+                            clicked => { root.settings_clicked(); }
+                        }
+                    }
+
+                    VectorIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        name: "settings";
+                        icon_color: settings_touch.has-hover ? DesignTokens.text-primary : DesignTokens.text-secondary;
+                        icon_size: 16px;
                     }
                 }
             }

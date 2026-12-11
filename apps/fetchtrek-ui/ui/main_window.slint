@@ -7,6 +7,7 @@ import { Inspector, InspectorDetails, ChunkSlice, WorkerCursor } from "inspector
 import { AddDownloadModal, AddTaskFormData } from "add_dialog.slint";
 import { PreferencesModal, UserSettingsData } from "settings_modal.slint";
 
+export { DesignTokens }
 export { TaskRowData }
 export { TaskDisplayStatus }
 export { InspectorDetails, ChunkSlice, WorkerCursor }
@@ -19,20 +20,24 @@ export component MainWindow inherits Window {
     preferred-height: 800px;
     min-width: 960px;
     min-height: 600px;
-    default-font-family: "Segoe UI, Segoe UI Symbol, sans-serif";
+    default-font-family: DesignTokens.font-sans;
     background: DesignTokens.surface-void;
 
     in-out property <[TaskRowData]> tasks;
     in-out property <string> active_category: "All Tasks";
+    in-out property <string> search_query: "";
     in property <int> count_all: 0;
     in property <int> count_downloading: 0;
     in property <int> count_paused: 0;
     in property <int> count_completed: 0;
     in property <int> count_failed: 0;
     in property <int> selected_count: 0;
+    in property <string> focused_task_id: "";
     in property <string> aggregate_download_speed: "0.0 MB/s";
     in property <string> aggregate_upload_speed: "0.0 MB/s";
     in property <string> daemon_status: "Connecting...";
+    in-out property <bool> is_throttled: false;
+    in-out property <int> active_speed_limit_mb: 0;
 
     in-out property <bool> is_inspector_expanded: true;
     in-out property <InspectorDetails> inspector_details;
@@ -40,16 +45,20 @@ export component MainWindow inherits Window {
     // Modals
     in-out property <bool> show_add_modal: false;
     in-out property <bool> show_settings_modal: false;
+    in-out property <int> import_preview_count: 0;
     in-out property <AddTaskFormData> add_form_data;
     in-out property <UserSettingsData> settings_data;
 
     callback add_download_clicked();
     callback resume_all_clicked();
     callback pause_all_clicked();
+    callback toggle_speed_limiter();
     callback settings_clicked();
     callback search_query_changed(string);
     callback filter_category_selected(string);
+    callback row_focused(string);
     callback row_selected(string);
+    callback row_move_focus(int);
     callback row_toggle_pause_resume(string);
     callback row_open_folder(string);
     callback row_delete(string);
@@ -57,6 +66,7 @@ export component MainWindow inherits Window {
     callback batch_pause_clicked();
     callback batch_delete_clicked();
     callback deselect_all_clicked();
+    callback empty_clear_filters_clicked();
     callback open_folder_clicked(string);
     callback copy_url_clicked(string);
 
@@ -65,9 +75,13 @@ export component MainWindow inherits Window {
     callback add_modal_cancel();
     callback add_modal_paste_clipboard();
     callback add_modal_browse_path();
+    callback add_modal_browse_torrent();
+    callback add_modal_browse_import_file();
     callback settings_modal_save(UserSettingsData);
     callback settings_modal_cancel();
     callback settings_modal_browse_path();
+    callback settings_live_theme_changed(int);
+    callback settings_live_reduce_motion_changed(bool);
 
     forward-focus: key_handler;
     key_handler := FocusScope {
@@ -81,6 +95,35 @@ export component MainWindow inherits Window {
                     root.settings_modal_cancel();
                     return accept;
                 }
+                if root.search_query != "" {
+                    root.search_query = "";
+                    root.search_query_changed("");
+                    return accept;
+                }
+            }
+            if event.modifiers.control {
+                if event.text == "f" || event.text == "F" {
+                    header_bar.focus-search();
+                    return accept;
+                }
+                if event.text == "n" || event.text == "N" {
+                    root.add_download_clicked();
+                    return accept;
+                }
+                if event.text == "," {
+                    root.settings_clicked();
+                    return accept;
+                }
+            }
+            if !root.show_add_modal && !root.show_settings_modal {
+                if event.text == Key.DownArrow {
+                    root.row_move_focus(1);
+                    return accept;
+                }
+                if event.text == Key.UpArrow {
+                    root.row_move_focus(-1);
+                    return accept;
+                }
             }
             reject
         }
@@ -89,20 +132,21 @@ export component MainWindow inherits Window {
     VerticalLayout {
         spacing: 0px;
 
-        // Global Header Bar (52px)
-        HeaderBar {
+        header_bar := HeaderBar {
+            search_text <=> root.search_query;
+            is_throttled <=> root.is_throttled;
+            active_speed_limit_mb: root.active_speed_limit_mb;
             add_download_clicked => { root.add_download_clicked(); }
             resume_all_clicked => { root.resume_all_clicked(); }
             pause_all_clicked => { root.pause_all_clicked(); }
+            toggle_speed_limiter => { root.toggle_speed_limiter(); }
             settings_clicked => { root.settings_clicked(); }
             search_query_changed(query) => { root.search_query_changed(query); }
         }
 
-        // Main Workstation Body
         HorizontalLayout {
             spacing: 0px;
 
-            // Navigation Sidebar (220px)
             Sidebar {
                 selected_category <=> root.active_category;
                 count_all: root.count_all;
@@ -116,7 +160,6 @@ export component MainWindow inherits Window {
                 filter_category_selected(cat) => { root.filter_category_selected(cat); }
             }
 
-            // Central Work Area: Table + Collapsible Inspector Drawer
             VerticalLayout {
                 horizontal-stretch: 1.0;
                 spacing: 0px;
@@ -125,6 +168,11 @@ export component MainWindow inherits Window {
                     vertical-stretch: 1.0;
                     tasks <=> root.tasks;
                     selected_count: root.selected_count;
+                    total_task_count: root.count_all;
+                    active_category: root.active_category;
+                    search_query: root.search_query;
+                    focused_task_id: root.focused_task_id;
+                    row_focused(id) => { root.row_focused(id); }
                     row_selected(id) => { root.row_selected(id); }
                     row_toggle_pause_resume(id) => { root.row_toggle_pause_resume(id); }
                     row_open_folder(id) => { root.row_open_folder(id); }
@@ -133,6 +181,8 @@ export component MainWindow inherits Window {
                     batch_pause_clicked => { root.batch_pause_clicked(); }
                     batch_delete_clicked => { root.batch_delete_clicked(); }
                     deselect_all_clicked => { root.deselect_all_clicked(); }
+                    empty_add_clicked => { root.add_download_clicked(); }
+                    empty_clear_filters_clicked => { root.empty_clear_filters_clicked(); }
                 }
 
                 Inspector {
@@ -147,13 +197,12 @@ export component MainWindow inherits Window {
         }
     }
 
-    // Modal Dialog Overlays with Scrim
     if root.show_add_modal : Rectangle {
         x: 0px;
         y: 0px;
         width: root.width;
         height: root.height;
-        background: #00000099;
+        background: DesignTokens.scrim-backdrop;
 
         TouchArea {
             clicked => { root.add_modal_cancel(); }
@@ -161,10 +210,13 @@ export component MainWindow inherits Window {
 
         AddDownloadModal {
             form_data <=> root.add_form_data;
+            imported_url_count: root.import_preview_count;
             submit(data) => { root.add_modal_submit(data); }
             cancel => { root.add_modal_cancel(); }
             paste_clipboard => { root.add_modal_paste_clipboard(); }
             browse_destination => { root.add_modal_browse_path(); }
+            browse_torrent_file => { root.add_modal_browse_torrent(); }
+            browse_import_file => { root.add_modal_browse_import_file(); }
         }
     }
 
@@ -173,7 +225,7 @@ export component MainWindow inherits Window {
         y: 0px;
         width: root.width;
         height: root.height;
-        background: #00000099;
+        background: DesignTokens.scrim-backdrop;
 
         TouchArea {
             clicked => { root.settings_modal_cancel(); }
@@ -184,6 +236,8 @@ export component MainWindow inherits Window {
             save(data) => { root.settings_modal_save(data); }
             cancel => { root.settings_modal_cancel(); }
             browse_default_path => { root.settings_modal_browse_path(); }
+            live_theme_changed(mode) => { root.settings_live_theme_changed(mode); }
+            live_reduce_motion_changed(rm) => { root.settings_live_reduce_motion_changed(rm); }
         }
     }
 }

@@ -16,9 +16,9 @@ export component ChunkMap inherits Rectangle {
 
     height: 24px;
     background: DesignTokens.surface-inset;
-    border-radius: 4px;
+    border-radius: 5px;
     border-width: 1px;
-    border-color: DesignTokens.border-hairline;
+    border-color: DesignTokens.border-control.with-alpha(0.55);
     clip: true;
 
     // Render downloaded slices
@@ -26,7 +26,14 @@ export component ChunkMap inherits Rectangle {
         x: parent.width * Math.max(0.0, Math.min(1.0, chunk.start_ratio));
         width: parent.width * Math.max(0.0, Math.min(1.0, chunk.width_ratio));
         height: parent.height;
-        background: chunk.is_verified ? DesignTokens.status-green : DesignTokens.primary-blue;
+        background: chunk.is_verified ? DesignTokens.status-green : DesignTokens.accent-fill;
+
+        // Top highlight bar distinguishing verified vs active slices independent of color hue
+        Rectangle {
+            y: 0px;
+            height: chunk.is_verified ? 3px : 0px;
+            background: DesignTokens.text-on-accent.with-alpha(0.45);
+        }
     }
 
     // Render active worker cursor needles
@@ -34,6 +41,6 @@ export component ChunkMap inherits Rectangle {
         x: parent.width * Math.max(0.0, Math.min(1.0, cursor.position_ratio)) - 1px;
         width: 2px;
         height: parent.height;
-        background: #ffffff;
+        background: DesignTokens.text-primary;
     }
 }

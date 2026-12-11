@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSettingsData {
-    pub theme_mode: i32, // 0: Auto, 1: Dark, 2: Light, 3: OLED
+    pub theme_mode: i32, // 0: Auto, 1: Dark, 2: Light, 3: AMOLED Black
+    #[serde(default)]
+    pub reduce_motion: bool,
     pub start_on_boot: bool,
     pub minimize_to_tray: bool,
     pub show_notifications: bool,
@@ -21,6 +23,7 @@ impl Default for UserSettingsData {
         let default_download_path = get_default_download_dir();
         Self {
             theme_mode: 1, // Dark
+            reduce_motion: false,
             start_on_boot: false,
             minimize_to_tray: true,
             show_notifications: true,
@@ -124,4 +127,126 @@ pub fn resolve_destination_file_path(
     } else {
         trimmed.to_string()
     }
+}
+
+/// Opens a native OS folder selection dialog and returns the chosen path if confirmed.
+pub fn pick_folder_dialog(title: &str) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
+        use windows_sys::Win32::UI::Shell::{
+            SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+            BROWSEINFOW,
+        };
+
+        let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut display_buf = [0u16; 260];
+        let mut path_buf = [0u16; 32768];
+
+        unsafe {
+            let co_hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            let mut bi: BROWSEINFOW = std::mem::zeroed();
+            bi.pszDisplayName = display_buf.as_mut_ptr();
+            bi.lpszTitle = title_wide.as_ptr();
+            bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+
+            let pidl = SHBrowseForFolderW(&bi);
+            let selected = if !pidl.is_null() {
+                let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) != 0;
+                CoTaskMemFree(pidl as *const core::ffi::c_void);
+                if ok {
+                    let len = path_buf
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(path_buf.len());
+                    Some(
+                        OsString::from_wide(&path_buf[..len])
+                            .to_string_lossy()
+                            .to_string(),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if co_hr >= 0 {
+                CoUninitialize();
+            }
+            selected
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = title;
+        None
+    }
+}
+
+/// Opens a native OS file picker dialog with a custom description and semicolon-separated pattern (e.g. "*.torrent").
+pub fn pick_file_dialog(title: &str, filter_label: &str, pattern: &str) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::UI::Controls::Dialogs::{
+            GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        };
+
+        let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let filter_wide: Vec<u16> = filter_label
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .chain(pattern.encode_utf16())
+            .chain(std::iter::once(0))
+            .chain("All Files (*.*)".encode_utf16())
+            .chain(std::iter::once(0))
+            .chain("*.*".encode_utf16())
+            .chain([0u16, 0u16])
+            .collect();
+        let mut file_buf = [0u16; 4096];
+
+        unsafe {
+            let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+            ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+            ofn.lpstrFilter = filter_wide.as_ptr();
+            ofn.lpstrFile = file_buf.as_mut_ptr();
+            ofn.nMaxFile = file_buf.len() as u32;
+            ofn.lpstrTitle = title_wide.as_ptr();
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+            if GetOpenFileNameW(&mut ofn) != 0 {
+                let len = file_buf
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(file_buf.len());
+                return Some(
+                    OsString::from_wide(&file_buf[..len])
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+        }
+        None
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, filter_label, pattern);
+        None
+    }
+}
+
+/// Reads non-empty non-comment lines from a batch URL list file for Import File.
+pub fn parse_urls_from_text(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(ToString::to_string)
+        .collect()
 }

@@ -1,7 +1,9 @@
 import { DesignTokens } from "tokens.slint";
+import { VectorIcon } from "icons.slint";
 
 export struct UserSettingsData {
-    theme_mode: int, // 0: Auto, 1: Dark, 2: Light, 3: OLED
+    theme_mode: int, // 0: Auto, 1: Dark, 2: Light, 3: AMOLED Black
+    reduce_motion: bool,
     start_on_boot: bool,
     minimize_to_tray: bool,
     show_notifications: bool,
@@ -15,20 +17,42 @@ export struct UserSettingsData {
 
 component SettingsButton inherits Rectangle {
     in property <string> text;
-    in property <string> icon: "";
+    in property <string> icon_name: "";
     in property <bool> is-primary: false;
     callback clicked();
 
-    height: 34px;
-    border-radius: 6px;
+    height: 36px;
+    border-radius: 7px;
     border-width: root.is-primary ? 0px : 1px;
-    border-color: DesignTokens.border-hairline;
-    background: touch.pressed ? (root.is-primary ? DesignTokens.primary-blue.darker(0.2) : DesignTokens.surface-hover.darker(0.1)) :
-                touch.has-hover ? (root.is-primary ? DesignTokens.primary-blue-hover : DesignTokens.surface-hover) :
-                (root.is-primary ? DesignTokens.primary-blue : DesignTokens.surface-card);
+    border-color: focus.has-focus ? DesignTokens.border-focus : DesignTokens.border-control;
+    background: touch.pressed ? (root.is-primary ? DesignTokens.accent-fill-hover : DesignTokens.surface-inset) :
+                touch.has-hover ? (root.is-primary ? DesignTokens.accent-fill-hover : DesignTokens.surface-hover) :
+                (root.is-primary ? DesignTokens.accent-fill : DesignTokens.surface-card);
 
-    touch := TouchArea {
-        clicked => { root.clicked(); }
+    if focus.has-focus : Rectangle {
+        x: -2px;
+        y: -2px;
+        width: parent.width + 4px;
+        height: parent.height + 4px;
+        border-radius: 9px;
+        border-width: 2px;
+        border-color: DesignTokens.border-focus;
+    }
+
+    focus := FocusScope {
+        accessible-role: button;
+        accessible-label: root.text;
+        accessible-action-default => { root.clicked(); }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+        }
     }
 
     HorizontalLayout {
@@ -37,18 +61,22 @@ component SettingsButton inherits Rectangle {
         spacing: 6px;
         alignment: center;
 
-        if root.icon != "" : Text {
-            text: root.icon;
-            font-size: 12px;
-            color: root.is-primary ? #ffffff : DesignTokens.text-primary;
-            vertical-alignment: center;
+        if root.icon_name != "" : VerticalLayout {
+            alignment: center;
+            VectorIcon {
+                name: root.icon_name;
+                icon_color: root.is-primary ? DesignTokens.text-on-accent : DesignTokens.text-primary;
+                icon_size: 13px;
+                stroke_width: 2.2;
+            }
         }
 
         Text {
             text: root.text;
-            font-size: 12px;
-            font-weight: root.is-primary ? 700 : 600;
-            color: root.is-primary ? #ffffff : DesignTokens.text-primary;
+            font-size: 13px;
+            font-family: DesignTokens.font-sans;
+            font-weight: 600;
+            color: root.is-primary ? DesignTokens.text-on-accent : DesignTokens.text-primary;
             vertical-alignment: center;
         }
     }
@@ -56,36 +84,54 @@ component SettingsButton inherits Rectangle {
 
 component NavRailItem inherits Rectangle {
     in property <string> label;
-    in property <string> icon;
+    in property <string> icon_name;
     in property <bool> is-active: false;
     callback clicked();
 
     height: 38px;
-    border-radius: 6px;
-    background: root.is-active ? DesignTokens.surface-card :
+    border-radius: 7px;
+    background: root.is-active ? DesignTokens.surface-selected :
                 (touch.has-hover ? DesignTokens.surface-hover : transparent);
-    border-width: root.is-active ? 1px : 0px;
-    border-color: root.is-active ? DesignTokens.border-hairline : transparent;
+    border-width: focus.has-focus ? 2px : (root.is-active ? 1px : 0px);
+    border-color: focus.has-focus ? DesignTokens.border-focus :
+                  (root.is-active ? DesignTokens.border-selected.with-alpha(0.35) : transparent);
 
-    touch := TouchArea {
-        clicked => { root.clicked(); }
+    focus := FocusScope {
+        accessible-role: tab;
+        accessible-label: root.label;
+        accessible-checked: root.is-active;
+        accessible-action-default => { root.clicked(); }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+        }
     }
 
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 12px;
-        spacing: 8px;
+        spacing: 9px;
         alignment: start;
 
-        Text {
-            text: root.icon;
-            font-size: 13px;
-            vertical-alignment: center;
+        VerticalLayout {
+            alignment: center;
+            VectorIcon {
+                name: root.icon_name;
+                icon_color: root.is-active ? DesignTokens.primary-blue : DesignTokens.text-secondary;
+                icon_size: 14px;
+            }
         }
 
         Text {
             text: root.label;
-            font-size: 13px;
+            font-size: 12px;
+            font-family: DesignTokens.font-sans;
             font-weight: root.is-active ? 700 : 500;
             color: root.is-active ? DesignTokens.text-primary : DesignTokens.text-secondary;
             vertical-alignment: center;
@@ -95,40 +141,97 @@ component NavRailItem inherits Rectangle {
 
 component ThemeCard inherits Rectangle {
     in property <string> title;
-    in property <color> preview-color;
+    in property <color> bg_color;
+    in property <color> bar_color;
+    in property <color> accent_color;
+    in property <bool> is-split: false;
     in property <bool> is-selected: false;
     callback clicked();
 
-    height: 70px;
     horizontal-stretch: 1.0;
+    height: 82px;
     border-radius: 8px;
-    background: DesignTokens.surface-input;
-    border-width: root.is-selected ? 2px : 1px;
-    border-color: root.is-selected ? DesignTokens.primary-blue : DesignTokens.border-hairline;
+    background: root.is-selected ? DesignTokens.surface-selected :
+                (touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card);
+    border-width: focus.has-focus ? 2px : (root.is-selected ? 2px : 1px);
+    border-color: focus.has-focus ? DesignTokens.border-focus :
+                  (root.is-selected ? DesignTokens.primary-blue : DesignTokens.border-control);
 
-    touch := TouchArea {
-        clicked => { root.clicked(); }
+    focus := FocusScope {
+        accessible-role: button;
+        accessible-label: "Theme: " + root.title;
+        accessible-checked: root.is-selected;
+        accessible-action-default => { root.clicked(); }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+        }
     }
 
     VerticalLayout {
-        padding: 8px;
-        spacing: 6px;
+        padding: 10px;
+        spacing: 8px;
         alignment: center;
 
-        Rectangle {
-            width: 32px;
-            height: 20px;
-            border-radius: 4px;
-            background: root.preview-color;
-            border-width: 1px;
-            border-color: #ffffff.with-alpha(0.2);
+        // Mini app window swatch preview
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 54px;
+                height: 34px;
+                border-radius: 5px;
+                background: root.bg_color;
+                border-width: 1px;
+                border-color: DesignTokens.border-control;
+                clip: true;
+
+                // Split half for Auto (OS)
+                if root.is-split : Rectangle {
+                    x: parent.width / 2;
+                    width: parent.width / 2;
+                    height: parent.height;
+                    background: #f5f5f7;
+                }
+
+                // Mini sidebar + accent pill
+                Rectangle {
+                    x: 4px;
+                    y: 4px;
+                    width: 14px;
+                    height: 26px;
+                    border-radius: 2px;
+                    background: root.bar_color;
+                }
+                Rectangle {
+                    x: 22px;
+                    y: 6px;
+                    width: 24px;
+                    height: 6px;
+                    border-radius: 2px;
+                    background: root.accent_color;
+                }
+                Rectangle {
+                    x: 22px;
+                    y: 16px;
+                    width: 24px;
+                    height: 4px;
+                    border-radius: 2px;
+                    background: root.bar_color;
+                }
+            }
         }
 
         Text {
             text: root.title;
             font-size: 11px;
-            font-weight: root.is-selected ? 700 : 500;
-            color: root.is-selected ? DesignTokens.text-primary : DesignTokens.text-secondary;
+            font-weight: root.is-selected ? 700 : 600;
+            color: root.is-selected ? DesignTokens.primary-blue : DesignTokens.text-primary;
             horizontal-alignment: center;
         }
     }
@@ -141,44 +244,161 @@ component CheckboxRow inherits HorizontalLayout {
 
     spacing: 10px;
 
-    Rectangle {
-        width: 18px;
-        height: 18px;
-        border-radius: 4px;
-        border-width: 1px;
-        border-color: root.checked ? DesignTokens.primary-blue : DesignTokens.border-hairline;
-        background: root.checked ? DesignTokens.primary-blue : DesignTokens.surface-input;
+    VerticalLayout {
+        alignment: start;
+        padding-top: 2px;
 
-        TouchArea {
-            clicked => { root.checked = !root.checked; }
-        }
+        Rectangle {
+            width: 20px;
+            height: 20px;
+            border-radius: 5px;
+            border-width: check_focus.has-focus ? 2px : 1px;
+            border-color: check_focus.has-focus ? DesignTokens.border-focus :
+                          root.checked ? DesignTokens.accent-fill : DesignTokens.border-control;
+            background: root.checked ? DesignTokens.accent-fill : DesignTokens.surface-input;
 
-        if root.checked : Text {
-            text: "✓";
-            font-size: 12px;
-            font-weight: 700;
-            color: #ffffff;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+            check_focus := FocusScope {
+                accessible-role: checkbox;
+                accessible-label: root.label;
+                accessible-checked: root.checked;
+                accessible-action-default => { root.checked = !root.checked; }
+                key-pressed(event) => {
+                    if event.text == " " || event.text == Key.Return {
+                        root.checked = !root.checked;
+                        return accept;
+                    }
+                    reject
+                }
+                TouchArea {
+                    clicked => { root.checked = !root.checked; }
+                }
+            }
+
+            if root.checked : VectorIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                name: "check";
+                icon_color: DesignTokens.text-on-accent;
+                icon_size: 13px;
+                stroke_width: 2.5;
+            }
         }
     }
 
     VerticalLayout {
-        spacing: 2px;
         alignment: center;
+        spacing: 2px;
 
         Text {
             text: root.label;
             font-size: 12px;
             font-weight: 600;
             color: DesignTokens.text-primary;
-            vertical-alignment: center;
         }
 
         if root.description != "" : Text {
             text: root.description;
             font-size: 11px;
-            color: DesignTokens.text-muted;
+            color: DesignTokens.text-secondary;
+        }
+    }
+}
+
+component StepperControl inherits HorizontalLayout {
+    in property <string> value_text;
+    in property <color> value_color: DesignTokens.text-primary;
+    in property <string> dec_label;
+    in property <string> inc_label;
+    in property <length> box_width: 82px;
+    callback decrement();
+    callback increment();
+
+    spacing: 6px;
+    alignment: center;
+
+    Rectangle {
+        width: 28px;
+        height: 28px;
+        border-radius: 6px;
+        background: dec_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
+        border-width: dec_focus.has-focus ? 2px : 1px;
+        border-color: dec_focus.has-focus ? DesignTokens.border-focus : DesignTokens.border-control;
+
+        dec_focus := FocusScope {
+            accessible-role: button;
+            accessible-label: root.dec_label;
+            accessible-action-default => { root.decrement(); }
+            key-pressed(event) => {
+                if event.text == Key.Return || event.text == " " {
+                    root.decrement();
+                    return accept;
+                }
+                reject
+            }
+            dec_touch := TouchArea {
+                clicked => { root.decrement(); }
+            }
+        }
+
+        Text {
+            text: "−";
+            font-size: 14px;
+            font-weight: 700;
+            color: DesignTokens.text-primary;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    Rectangle {
+        width: root.box_width;
+        height: 28px;
+        border-radius: 6px;
+        background: DesignTokens.surface-input;
+        border-width: 1px;
+        border-color: DesignTokens.border-hairline;
+
+        Text {
+            text: root.value_text;
+            font-size: 12px;
+            font-family: DesignTokens.font-mono;
+            font-weight: 700;
+            color: root.value_color;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    Rectangle {
+        width: 28px;
+        height: 28px;
+        border-radius: 6px;
+        background: inc_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
+        border-width: inc_focus.has-focus ? 2px : 1px;
+        border-color: inc_focus.has-focus ? DesignTokens.border-focus : DesignTokens.border-control;
+
+        inc_focus := FocusScope {
+            accessible-role: button;
+            accessible-label: root.inc_label;
+            accessible-action-default => { root.increment(); }
+            key-pressed(event) => {
+                if event.text == Key.Return || event.text == " " {
+                    root.increment();
+                    return accept;
+                }
+                reject
+            }
+            inc_touch := TouchArea {
+                clicked => { root.increment(); }
+            }
+        }
+
+        Text {
+            text: "+";
+            font-size: 14px;
+            font-weight: 700;
+            color: DesignTokens.text-primary;
+            horizontal-alignment: center;
             vertical-alignment: center;
         }
     }
@@ -187,6 +407,7 @@ component CheckboxRow inherits HorizontalLayout {
 export component PreferencesModal inherits Rectangle {
     in-out property <UserSettingsData> settings: {
         theme_mode: 1,
+        reduce_motion: false,
         start_on_boot: false,
         minimize_to_tray: true,
         show_notifications: true,
@@ -203,13 +424,15 @@ export component PreferencesModal inherits Rectangle {
     callback save(UserSettingsData);
     callback cancel();
     callback browse_default_path();
+    callback live_theme_changed(int);
+    callback live_reduce_motion_changed(bool);
 
-    width: 680px;
-    height: 520px;
+    width: 720px;
+    height: 540px;
     border-radius: 12px;
     background: DesignTokens.surface-sidebar;
     border-width: 1px;
-    border-color: DesignTokens.border-focus;
+    border-color: DesignTokens.border-control;
     clip: true;
 
     VerticalLayout {
@@ -218,8 +441,9 @@ export component PreferencesModal inherits Rectangle {
 
         // Modal Header
         Rectangle {
-            height: 52px;
+            height: 54px;
             background: DesignTokens.surface-sidebar;
+
             Rectangle {
                 y: parent.height - 1px;
                 height: 1px;
@@ -228,44 +452,65 @@ export component PreferencesModal inherits Rectangle {
 
             HorizontalLayout {
                 padding-left: 20px;
-                padding-right: 20px;
+                padding-right: 16px;
                 alignment: space-between;
 
                 HorizontalLayout {
-                    spacing: 8px;
+                    spacing: 10px;
                     alignment: start;
 
-                    Text {
-                        text: "⚙️";
-                        font-size: 16px;
-                        vertical-alignment: center;
+                    VerticalLayout {
+                        alignment: center;
+                        VectorIcon {
+                            name: "settings";
+                            icon_color: DesignTokens.primary-blue;
+                            icon_size: 17px;
+                        }
                     }
 
                     Text {
                         text: "Preferences & Settings";
                         font-size: 15px;
+                        font-family: DesignTokens.font-sans;
                         font-weight: 700;
                         color: DesignTokens.text-primary;
                         vertical-alignment: center;
                     }
                 }
 
-                Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    border-radius: 6px;
-                    background: close_touch.has-hover ? DesignTokens.surface-hover : transparent;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 30px;
+                        height: 30px;
+                        border-radius: 6px;
+                        background: close_touch.has-hover ? DesignTokens.surface-hover : transparent;
+                        border-width: close_focus.has-focus ? 2px : 0px;
+                        border-color: DesignTokens.border-focus;
 
-                    close_touch := TouchArea {
-                        clicked => { root.cancel(); }
-                    }
+                        close_focus := FocusScope {
+                            accessible-role: button;
+                            accessible-label: "Close Preferences dialog";
+                            accessible-action-default => { root.cancel(); }
+                            key-pressed(event) => {
+                                if event.text == Key.Return || event.text == " " {
+                                    root.cancel();
+                                    return accept;
+                                }
+                                reject
+                            }
+                            close_touch := TouchArea {
+                                clicked => { root.cancel(); }
+                            }
+                        }
 
-                    Text {
-                        text: "✕";
-                        font-size: 14px;
-                        color: DesignTokens.text-secondary;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                        VectorIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            name: "close";
+                            icon_color: DesignTokens.text-secondary;
+                            icon_size: 14px;
+                        }
                     }
                 }
             }
@@ -276,10 +521,10 @@ export component PreferencesModal inherits Rectangle {
             vertical-stretch: 1.0;
             spacing: 0px;
 
-            // Left Navigation Rail (170px)
+            // Left Navigation Rail (184px)
             Rectangle {
-                width: 170px;
-                background: DesignTokens.surface-inset;
+                width: 184px;
+                background: DesignTokens.surface-sidebar;
                 Rectangle {
                     x: parent.width - 1px;
                     width: 1px;
@@ -293,35 +538,35 @@ export component PreferencesModal inherits Rectangle {
 
                     NavRailItem {
                         label: "General";
-                        icon: "⚙";
+                        icon_name: "settings";
                         is-active: root.active_pane == 0;
                         clicked => { root.active_pane = 0; }
                     }
 
                     NavRailItem {
                         label: "Engine & Storage";
-                        icon: "💾";
+                        icon_name: "hard-drive";
                         is-active: root.active_pane == 1;
                         clicked => { root.active_pane = 1; }
                     }
 
                     NavRailItem {
                         label: "Network & Limiter";
-                        icon: "⚡";
+                        icon_name: "lightning";
                         is-active: root.active_pane == 2;
                         clicked => { root.active_pane = 2; }
                     }
 
                     NavRailItem {
                         label: "Security & IPC";
-                        icon: "🛡";
+                        icon_name: "shield";
                         is-active: root.active_pane == 3;
                         clicked => { root.active_pane = 3; }
                     }
                 }
             }
 
-            // Right Content Canvas
+            // Right Content Canvas (top-aligned, zero empty vertical gaps)
             Rectangle {
                 horizontal-stretch: 1.0;
                 background: DesignTokens.surface-void;
@@ -329,64 +574,149 @@ export component PreferencesModal inherits Rectangle {
                 VerticalLayout {
                     padding: 20px;
                     spacing: 16px;
+                    alignment: start;
 
                     // Pane 0: General
                     if root.active_pane == 0 : VerticalLayout {
-                        spacing: 16px;
+                        alignment: start;
+                        spacing: 18px;
 
-                        // Theme Selection
                         VerticalLayout {
-                            spacing: 8px;
+                            alignment: start;
+                            spacing: 10px;
 
                             Text {
-                                text: "Interface Appearance";
+                                text: "Appearance";
                                 font-size: 13px;
                                 font-weight: 700;
                                 color: DesignTokens.text-primary;
                             }
 
                             HorizontalLayout {
-                                spacing: 8px;
+                                spacing: 10px;
 
                                 ThemeCard {
                                     title: "Auto (OS)";
-                                    preview-color: #334155;
+                                    bg_color: #1b1b1e;
+                                    bar_color: #4b5563;
+                                    accent_color: #0a84ff;
+                                    is-split: true;
                                     is-selected: root.settings.theme_mode == 0;
-                                    clicked => { root.settings.theme_mode = 0; }
+                                    clicked => {
+                                        root.settings.theme_mode = 0;
+                                        root.live_theme_changed(0);
+                                    }
                                 }
 
                                 ThemeCard {
                                     title: "Dark";
-                                    preview-color: #0d1117;
+                                    bg_color: #141416;
+                                    bar_color: #2c2c32;
+                                    accent_color: #0a68d8;
                                     is-selected: root.settings.theme_mode == 1;
-                                    clicked => { root.settings.theme_mode = 1; }
+                                    clicked => {
+                                        root.settings.theme_mode = 1;
+                                        root.live_theme_changed(1);
+                                    }
                                 }
 
                                 ThemeCard {
                                     title: "Light";
-                                    preview-color: #f8fafc;
+                                    bg_color: #f5f5f7;
+                                    bar_color: #d1d5db;
+                                    accent_color: #005ec4;
                                     is-selected: root.settings.theme_mode == 2;
-                                    clicked => { root.settings.theme_mode = 2; }
+                                    clicked => {
+                                        root.settings.theme_mode = 2;
+                                        root.live_theme_changed(2);
+                                    }
                                 }
 
                                 ThemeCard {
-                                    title: "OLED Black";
-                                    preview-color: #000000;
+                                    title: "AMOLED Black";
+                                    bg_color: #000000;
+                                    bar_color: #1c1c21;
+                                    accent_color: #58a6ff;
                                     is-selected: root.settings.theme_mode == 3;
-                                    clicked => { root.settings.theme_mode = 3; }
+                                    clicked => {
+                                        root.settings.theme_mode = 3;
+                                        root.live_theme_changed(3);
+                                    }
                                 }
                             }
                         }
 
-                        // Window Behavior
+                        // Accessibility & Motion
                         VerticalLayout {
+                            alignment: start;
                             spacing: 10px;
 
                             Text {
-                                text: "Window & Tray Behavior";
+                                text: "Accessibility & System Behavior";
                                 font-size: 13px;
                                 font-weight: 700;
                                 color: DesignTokens.text-primary;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+
+                                VerticalLayout {
+                                    alignment: start;
+                                    padding-top: 2px;
+
+                                    Rectangle {
+                                        width: 20px;
+                                        height: 20px;
+                                        border-radius: 5px;
+                                        border-width: rm_focus.has-focus ? 2px : 1px;
+                                        border-color: rm_focus.has-focus ? DesignTokens.border-focus :
+                                                      root.settings.reduce_motion ? DesignTokens.accent-fill : DesignTokens.border-control;
+                                        background: root.settings.reduce_motion ? DesignTokens.accent-fill : DesignTokens.surface-input;
+
+                                        rm_focus := FocusScope {
+                                            accessible-role: checkbox;
+                                            accessible-label: "Reduce motion and UI animations";
+                                            accessible-checked: root.settings.reduce_motion;
+                                            accessible-action-default => {
+                                                root.settings.reduce_motion = !root.settings.reduce_motion;
+                                                root.live_reduce_motion_changed(root.settings.reduce_motion);
+                                            }
+                                            TouchArea {
+                                                clicked => {
+                                                    root.settings.reduce_motion = !root.settings.reduce_motion;
+                                                    root.live_reduce_motion_changed(root.settings.reduce_motion);
+                                                }
+                                            }
+                                        }
+
+                                        if root.settings.reduce_motion : VectorIcon {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            name: "check";
+                                            icon_color: DesignTokens.text-on-accent;
+                                            icon_size: 13px;
+                                            stroke_width: 2.5;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "Reduce motion and UI animations";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: DesignTokens.text-primary;
+                                    }
+                                    Text {
+                                        text: "Disables smooth drawer, progress, and hover transitions";
+                                        font-size: 11px;
+                                        color: DesignTokens.text-secondary;
+                                    }
+                                }
                             }
 
                             CheckboxRow {
@@ -403,7 +733,7 @@ export component PreferencesModal inherits Rectangle {
 
                             CheckboxRow {
                                 checked <=> root.settings.show_notifications;
-                                label: "Show native OS toast notification on download completion";
+                                label: "Show native OS toast notification on completion";
                                 description: "Displays completion banner with 'Open File' action";
                             }
                         }
@@ -411,7 +741,8 @@ export component PreferencesModal inherits Rectangle {
 
                     // Pane 1: Engine & Storage
                     if root.active_pane == 1 : VerticalLayout {
-                        spacing: 16px;
+                        alignment: start;
+                        spacing: 18px;
 
                         Text {
                             text: "Storage Engine & Positional Allocations";
@@ -420,8 +751,8 @@ export component PreferencesModal inherits Rectangle {
                             color: DesignTokens.text-primary;
                         }
 
-                        // Default download directory
                         VerticalLayout {
+                            alignment: start;
                             spacing: 6px;
 
                             Text {
@@ -432,11 +763,11 @@ export component PreferencesModal inherits Rectangle {
                             }
 
                             Rectangle {
-                                height: 36px;
+                                height: 38px;
                                 background: DesignTokens.surface-input;
-                                border-radius: 6px;
-                                border-width: 1px;
-                                border-color: DesignTokens.border-hairline;
+                                border-radius: 7px;
+                                border-width: path_input.has-focus ? 2px : 1px;
+                                border-color: path_input.has-focus ? DesignTokens.border-focus : DesignTokens.border-control;
 
                                 HorizontalLayout {
                                     padding-left: 10px;
@@ -444,35 +775,48 @@ export component PreferencesModal inherits Rectangle {
                                     spacing: 6px;
 
                                     Rectangle {
+                                        horizontal-stretch: 1.0;
                                         clip: true;
-                                        TextInput {
+                                        path_input := TextInput {
+                                            x: 0px;
+                                            y: 0px;
+                                            width: parent.width;
+                                            height: parent.height;
                                             text <=> root.settings.default_download_path;
                                             font-size: 12px;
+                                            font-family: DesignTokens.font-mono;
                                             color: DesignTokens.text-primary;
                                             vertical-alignment: center;
+                                            accessible-role: text-input;
+                                            accessible-label: "Default download directory";
                                         }
                                     }
 
-                                    Rectangle {
-                                        width: 68px;
-                                        height: 26px;
-                                        border-radius: 4px;
-                                        background: browse_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
-                                        border-width: 1px;
-                                        border-color: DesignTokens.border-hairline;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 72px;
+                                            height: 26px;
+                                            border-radius: 5px;
+                                            background: browse_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
+                                            border-width: 1px;
+                                            border-color: DesignTokens.border-control;
 
-                                        browse_touch := TouchArea {
-                                            clicked => { root.browse_default_path(); }
-                                        }
+                                            browse_touch := TouchArea {
+                                                accessible-role: button;
+                                                accessible-label: "Browse default download directory";
+                                                clicked => { root.browse_default_path(); }
+                                            }
 
-                                        HorizontalLayout {
-                                            alignment: center;
-                                            Text {
-                                                text: "Browse...";
-                                                font-size: 11px;
-                                                font-weight: 500;
-                                                color: DesignTokens.text-primary;
-                                                vertical-alignment: center;
+                                            HorizontalLayout {
+                                                alignment: center;
+                                                Text {
+                                                    text: "Browse...";
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    color: DesignTokens.text-primary;
+                                                    vertical-alignment: center;
+                                                }
                                             }
                                         }
                                     }
@@ -486,45 +830,39 @@ export component PreferencesModal inherits Rectangle {
                             description: "Prevents disk fragmentation without waiting for full zeroes allocation";
                         }
 
-                        // Cursor rewind
                         HorizontalLayout {
                             spacing: 12px;
                             alignment: space-between;
 
                             VerticalLayout {
                                 alignment: center;
+                                spacing: 2px;
                                 Text {
                                     text: "Resume Cursor Safety Rewind";
                                     font-size: 12px;
                                     font-weight: 600;
-                                    color: DesignTokens.text-secondary;
+                                    color: DesignTokens.text-primary;
                                 }
                                 Text {
                                     text: "Bytes re-fetched on resume to guard against dirty socket buffers";
                                     font-size: 11px;
-                                    color: DesignTokens.text-muted;
+                                    color: DesignTokens.text-secondary;
                                 }
                             }
 
-                            HorizontalLayout {
-                                spacing: 6px;
-                                alignment: center;
-
-                                Rectangle {
-                                    width: 70px;
-                                    height: 30px;
-                                    border-radius: 4px;
-                                    background: DesignTokens.surface-input;
-                                    border-width: 1px;
-                                    border-color: DesignTokens.border-hairline;
-
-                                    Text {
-                                        text: "\{root.settings.cursor_rewind_kb} KB";
-                                        font-size: 12px;
-                                        font-weight: 700;
-                                        color: DesignTokens.text-primary;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
+                            StepperControl {
+                                value_text: "\{root.settings.cursor_rewind_kb} KB";
+                                dec_label: "Decrease cursor rewind KB";
+                                inc_label: "Increase cursor rewind KB";
+                                box_width: 74px;
+                                decrement => {
+                                    if root.settings.cursor_rewind_kb >= 16 {
+                                        root.settings.cursor_rewind_kb -= 16;
+                                    }
+                                }
+                                increment => {
+                                    if root.settings.cursor_rewind_kb < 512 {
+                                        root.settings.cursor_rewind_kb += 16;
                                     }
                                 }
                             }
@@ -533,7 +871,8 @@ export component PreferencesModal inherits Rectangle {
 
                     // Pane 2: Network & Limiter
                     if root.active_pane == 2 : VerticalLayout {
-                        spacing: 16px;
+                        alignment: start;
+                        spacing: 18px;
 
                         Text {
                             text: "Bandwidth Shaping & Concurrency Caps";
@@ -542,183 +881,119 @@ export component PreferencesModal inherits Rectangle {
                             color: DesignTokens.text-primary;
                         }
 
-                        // Speed limit
                         HorizontalLayout {
                             spacing: 12px;
                             alignment: space-between;
 
                             VerticalLayout {
                                 alignment: center;
+                                spacing: 2px;
                                 Text {
                                     text: "Global Download Speed Limit";
                                     font-size: 12px;
                                     font-weight: 600;
-                                    color: DesignTokens.text-secondary;
+                                    color: DesignTokens.text-primary;
                                 }
                                 Text {
                                     text: "Token-bucket global throttle (0 for unlimited)";
                                     font-size: 11px;
-                                    color: DesignTokens.text-muted;
+                                    color: DesignTokens.text-secondary;
                                 }
                             }
 
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: center;
-
-                                Rectangle {
-                                    width: 28px;
-                                    height: 28px;
-                                    border-radius: 4px;
-                                    background: minus_limit.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
-                                    border-width: 1px;
-                                    border-color: DesignTokens.border-hairline;
-
-                                    minus_limit := TouchArea {
-                                        clicked => {
-                                            if root.settings.global_speed_limit_mb > 0 {
-                                                root.settings.global_speed_limit_mb -= 5;
-                                            }
-                                        }
-                                    }
-
-                                    Text {
-                                        text: "−";
-                                        font-size: 14px;
-                                        font-weight: 700;
-                                        color: DesignTokens.text-primary;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
+                            StepperControl {
+                                value_text: root.settings.global_speed_limit_mb == 0 ? "Unlimited" : "\{root.settings.global_speed_limit_mb} MB/s";
+                                value_color: root.settings.global_speed_limit_mb == 0 ? DesignTokens.status-green : DesignTokens.status-amber;
+                                dec_label: "Decrease global speed limit";
+                                inc_label: "Increase global speed limit";
+                                box_width: 92px;
+                                decrement => {
+                                    if root.settings.global_speed_limit_mb >= 5 {
+                                        root.settings.global_speed_limit_mb -= 5;
+                                    } else {
+                                        root.settings.global_speed_limit_mb = 0;
                                     }
                                 }
-
-                                Rectangle {
-                                    width: 90px;
-                                    height: 28px;
-                                    border-radius: 4px;
-                                    background: DesignTokens.surface-input;
-                                    border-width: 1px;
-                                    border-color: DesignTokens.border-hairline;
-
-                                    Text {
-                                        text: root.settings.global_speed_limit_mb == 0 ? "Unlimited" : "\{root.settings.global_speed_limit_mb} MB/s";
-                                        font-size: 11px;
-                                        font-weight: 700;
-                                        color: root.settings.global_speed_limit_mb == 0 ? DesignTokens.status-green : DesignTokens.status-amber;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                }
-
-                                Rectangle {
-                                    width: 28px;
-                                    height: 28px;
-                                    border-radius: 4px;
-                                    background: plus_limit.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
-                                    border-width: 1px;
-                                    border-color: DesignTokens.border-hairline;
-
-                                    plus_limit := TouchArea {
-                                        clicked => {
-                                            root.settings.global_speed_limit_mb += 5;
-                                        }
-                                    }
-
-                                    Text {
-                                        text: "+";
-                                        font-size: 14px;
-                                        font-weight: 700;
-                                        color: DesignTokens.text-primary;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
+                                increment => {
+                                    if root.settings.global_speed_limit_mb < 500 {
+                                        root.settings.global_speed_limit_mb += 5;
                                     }
                                 }
                             }
                         }
 
-                        // Max active tasks
                         HorizontalLayout {
                             spacing: 12px;
                             alignment: space-between;
 
                             VerticalLayout {
                                 alignment: center;
+                                spacing: 2px;
                                 Text {
                                     text: "Maximum Concurrent Active Downloads";
                                     font-size: 12px;
                                     font-weight: 600;
-                                    color: DesignTokens.text-secondary;
+                                    color: DesignTokens.text-primary;
                                 }
                                 Text {
                                     text: "Tasks queued beyond this limit await slots";
                                     font-size: 11px;
-                                    color: DesignTokens.text-muted;
+                                    color: DesignTokens.text-secondary;
                                 }
                             }
 
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: center;
-
-                                Rectangle {
-                                    width: 50px;
-                                    height: 28px;
-                                    border-radius: 4px;
-                                    background: DesignTokens.surface-input;
-                                    border-width: 1px;
-                                    border-color: DesignTokens.border-hairline;
-
-                                    Text {
-                                        text: "\{root.settings.max_active_tasks} tasks";
-                                        font-size: 11px;
-                                        font-weight: 700;
-                                        color: DesignTokens.text-primary;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
+                            StepperControl {
+                                value_text: "\{root.settings.max_active_tasks} tasks";
+                                dec_label: "Decrease maximum active tasks";
+                                inc_label: "Increase maximum active tasks";
+                                box_width: 80px;
+                                decrement => {
+                                    if root.settings.max_active_tasks > 1 {
+                                        root.settings.max_active_tasks -= 1;
+                                    }
+                                }
+                                increment => {
+                                    if root.settings.max_active_tasks < 16 {
+                                        root.settings.max_active_tasks += 1;
                                     }
                                 }
                             }
                         }
 
-                        // Default connections
                         HorizontalLayout {
                             spacing: 12px;
                             alignment: space-between;
 
                             VerticalLayout {
                                 alignment: center;
+                                spacing: 2px;
                                 Text {
                                     text: "Default Sockets per Task";
                                     font-size: 12px;
                                     font-weight: 600;
-                                    color: DesignTokens.text-secondary;
+                                    color: DesignTokens.text-primary;
                                 }
                                 Text {
                                     text: "Pre-set socket pool for new incoming downloads";
                                     font-size: 11px;
-                                    color: DesignTokens.text-muted;
+                                    color: DesignTokens.text-secondary;
                                 }
                             }
 
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: center;
-
-                                Rectangle {
-                                    width: 50px;
-                                    height: 28px;
-                                    border-radius: 4px;
-                                    background: DesignTokens.surface-input;
-                                    border-width: 1px;
-                                    border-color: DesignTokens.border-hairline;
-
-                                    Text {
-                                        text: "\{root.settings.default_connections} sockets";
-                                        font-size: 11px;
-                                        font-weight: 700;
-                                        color: DesignTokens.primary-blue;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
+                            StepperControl {
+                                value_text: "\{root.settings.default_connections} sockets";
+                                value_color: DesignTokens.primary-blue;
+                                dec_label: "Decrease default sockets per task";
+                                inc_label: "Increase default sockets per task";
+                                box_width: 88px;
+                                decrement => {
+                                    if root.settings.default_connections > 1 {
+                                        root.settings.default_connections -= 1;
+                                    }
+                                }
+                                increment => {
+                                    if root.settings.default_connections < 32 {
+                                        root.settings.default_connections += 1;
                                     }
                                 }
                             }
@@ -727,7 +1002,8 @@ export component PreferencesModal inherits Rectangle {
 
                     // Pane 3: Security & IPC
                     if root.active_pane == 3 : VerticalLayout {
-                        spacing: 16px;
+                        alignment: start;
+                        spacing: 18px;
 
                         Text {
                             text: "Security Boundary & Headless Daemon IPC";
@@ -736,8 +1012,8 @@ export component PreferencesModal inherits Rectangle {
                             color: DesignTokens.text-primary;
                         }
 
-                        // IPC Pipe
                         VerticalLayout {
+                            alignment: start;
                             spacing: 6px;
 
                             Text {
@@ -748,58 +1024,72 @@ export component PreferencesModal inherits Rectangle {
                             }
 
                             Rectangle {
-                                height: 34px;
+                                height: 36px;
                                 background: DesignTokens.surface-input;
-                                border-radius: 6px;
+                                border-radius: 7px;
                                 border-width: 1px;
                                 border-color: DesignTokens.border-hairline;
 
                                 HorizontalLayout {
-                                    padding-left: 10px;
-                                    padding-right: 10px;
+                                    padding-left: 12px;
+                                    padding-right: 12px;
                                     Text {
                                         text: "\\\\.\\pipe\\fetchtrek_daemon_{UID}";
-                                        font-size: 11px;
+                                        font-size: 12px;
+                                        font-family: DesignTokens.font-mono;
                                         font-weight: 500;
-                                        color: DesignTokens.text-muted;
+                                        color: DesignTokens.text-secondary;
                                         vertical-alignment: center;
                                     }
                                 }
                             }
                         }
 
-                        // Vault Status
                         HorizontalLayout {
                             spacing: 12px;
                             alignment: space-between;
 
                             VerticalLayout {
                                 alignment: center;
+                                spacing: 2px;
                                 Text {
                                     text: "Credential Vault Engine";
                                     font-size: 12px;
                                     font-weight: 600;
-                                    color: DesignTokens.text-secondary;
+                                    color: DesignTokens.text-primary;
                                 }
                                 Text {
                                     text: "Hardware/OS-backed encrypted credential storage";
                                     font-size: 11px;
-                                    color: DesignTokens.text-muted;
+                                    color: DesignTokens.text-secondary;
                                 }
                             }
 
                             Rectangle {
-                                height: 26px;
-                                border-radius: 4px;
-                                background: DesignTokens.status-green.with-alpha(0.12);
+                                height: 28px;
+                                border-radius: 6px;
+                                background: DesignTokens.status-green.with-alpha(DesignTokens.is_light ? 0.10 : 0.14);
                                 border-width: 1px;
-                                border-color: DesignTokens.status-green.with-alpha(0.3);
+                                border-color: DesignTokens.status-green.with-alpha(0.35);
 
                                 HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 8px;
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 6px;
+                                    alignment: center;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        VectorIcon {
+                                            name: "check";
+                                            icon_color: DesignTokens.status-green;
+                                            icon_size: 12px;
+                                            stroke_width: 2.3;
+                                        }
+                                    }
+
                                     Text {
-                                        text: "✓ OS DPAPI / Keychain Active";
+                                        text: "OS DPAPI / Keychain Active";
                                         font-size: 11px;
                                         font-weight: 700;
                                         color: DesignTokens.status-green;
@@ -809,38 +1099,51 @@ export component PreferencesModal inherits Rectangle {
                             }
                         }
 
-                        // Telemetry Status
                         HorizontalLayout {
                             spacing: 12px;
                             alignment: space-between;
 
                             VerticalLayout {
                                 alignment: center;
+                                spacing: 2px;
                                 Text {
                                     text: "Telemetry & Privacy Invariant";
                                     font-size: 12px;
                                     font-weight: 600;
-                                    color: DesignTokens.text-secondary;
+                                    color: DesignTokens.text-primary;
                                 }
                                 Text {
                                     text: "Zero cloud phoning home, zero usage analytics";
                                     font-size: 11px;
-                                    color: DesignTokens.text-muted;
+                                    color: DesignTokens.text-secondary;
                                 }
                             }
 
                             Rectangle {
-                                height: 26px;
-                                border-radius: 4px;
-                                background: DesignTokens.primary-blue.with-alpha(0.12);
+                                height: 28px;
+                                border-radius: 6px;
+                                background: DesignTokens.primary-blue.with-alpha(DesignTokens.is_light ? 0.10 : 0.14);
                                 border-width: 1px;
-                                border-color: DesignTokens.primary-blue.with-alpha(0.3);
+                                border-color: DesignTokens.primary-blue.with-alpha(0.35);
 
                                 HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 8px;
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 6px;
+                                    alignment: center;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        VectorIcon {
+                                            name: "shield";
+                                            icon_color: DesignTokens.primary-blue;
+                                            icon_size: 12px;
+                                            stroke_width: 2.1;
+                                        }
+                                    }
+
                                     Text {
-                                        text: "🛡 Absolute Zero Telemetry Verified";
+                                        text: "Zero Telemetry Verified";
                                         font-size: 11px;
                                         font-weight: 700;
                                         color: DesignTokens.primary-blue;
@@ -856,7 +1159,7 @@ export component PreferencesModal inherits Rectangle {
 
         // Modal Footer
         Rectangle {
-            height: 52px;
+            height: 56px;
             background: DesignTokens.surface-sidebar;
             Rectangle {
                 y: 0px;
@@ -867,7 +1170,7 @@ export component PreferencesModal inherits Rectangle {
             HorizontalLayout {
                 padding-left: 20px;
                 padding-right: 20px;
-                spacing: 12px;
+                spacing: 10px;
                 alignment: end;
 
                 SettingsButton {
@@ -878,7 +1181,7 @@ export component PreferencesModal inherits Rectangle {
 
                 SettingsButton {
                     text: "Save Changes";
-                    icon: "✓";
+                    icon_name: "check";
                     is-primary: true;
                     clicked => { root.save(root.settings); }
                 }

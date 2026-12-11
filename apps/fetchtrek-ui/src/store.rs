@@ -100,11 +100,25 @@ pub fn map_task_state_to_display(state: TaskState) -> TaskDisplayStatus {
     }
 }
 
+pub fn infer_protocol(url: &str) -> String {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("magnet:?") || lower.ends_with(".torrent") {
+        "bittorrent".to_string()
+    } else if lower.contains(".m3u8") {
+        "hls".to_string()
+    } else if lower.contains(".mpd") {
+        "dash".to_string()
+    } else {
+        "http".to_string()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TaskModelRecord {
     pub id: i64,
     pub filename: String,
     pub file_type: String,
+    pub protocol: String,
     pub source_url: String,
     pub destination_path: String,
     pub connection_count: usize,
@@ -120,10 +134,12 @@ pub struct TaskModelRecord {
 impl TaskModelRecord {
     pub fn new(id: i64, filename: String, source_url: String, destination_path: String) -> Self {
         let file_type = extract_file_type(&filename);
+        let protocol = infer_protocol(&source_url);
         Self {
             id,
             filename,
             file_type,
+            protocol,
             source_url,
             destination_path,
             connection_count: 4,
@@ -260,6 +276,7 @@ impl TaskStore {
     /// Determines if a given task matches the current active filter and search query.
     pub fn matches_filter(&self, record: &TaskModelRecord) -> bool {
         let cat = self.active_filter.trim().to_lowercase();
+        let proto = record.protocol.trim().to_lowercase();
         let matches_cat = match cat.as_str() {
             "" | "all" | "all tasks" => true,
             "downloading" => matches!(
@@ -273,6 +290,11 @@ impl TaskStore {
             "completed" => matches!(record.status, TaskState::Completed),
             "failed" => matches!(record.status, TaskState::FatalError),
             "queued" => matches!(record.status, TaskState::Queued | TaskState::Retrying),
+            "direct http/s" | "http" | "https" => matches!(proto.as_str(), "" | "http" | "https"),
+            "media streams" | "media" => matches!(proto.as_str(), "hls" | "dash"),
+            "bittorrent" | "torrent" => {
+                matches!(proto.as_str(), "bittorrent" | "torrent" | "magnet")
+            }
             _ => true,
         };
 
@@ -320,12 +342,14 @@ impl TaskStore {
     /// Updates the active sidebar filter category and updates visible rows.
     pub fn set_filter(&mut self, category: &str, window: &MainWindow) {
         self.active_filter = category.to_string();
+        window.set_active_category(category.into());
         self.rebuild_slint_model(window);
     }
 
     /// Updates the search query filter and updates visible rows.
     pub fn set_search_query(&mut self, query: &str, window: &MainWindow) {
         self.search_query = query.to_string();
+        window.set_search_query(query.into());
         self.rebuild_slint_model(window);
     }
 
@@ -348,6 +372,11 @@ impl TaskStore {
             if let Some(existing) = self.tasks.get_mut(&summary.id) {
                 existing.filename = summary.filename;
                 existing.file_type = file_type;
+                existing.protocol = if summary.protocol.is_empty() {
+                    infer_protocol(&summary.url)
+                } else {
+                    summary.protocol
+                };
                 existing.source_url = summary.url;
                 existing.destination_path = summary.destination_path;
                 if summary.total_bytes > 0 || summary.status == TaskState::Completed {
@@ -360,10 +389,16 @@ impl TaskStore {
                     existing.push_speed(summary.speed_bps);
                 }
             } else {
+                let protocol = if summary.protocol.is_empty() {
+                    infer_protocol(&summary.url)
+                } else {
+                    summary.protocol
+                };
                 let mut record = TaskModelRecord {
                     id: summary.id,
                     filename: summary.filename,
                     file_type,
+                    protocol,
                     source_url: summary.url,
                     destination_path: summary.destination_path,
                     connection_count: 4,
@@ -468,6 +503,15 @@ impl TaskStore {
         self.tasks.insert(p.task_id, record);
     }
 
+    /// Focuses a task row for inspection without toggling its batch checkbox.
+    pub fn focus_task(&mut self, id: i64, window: &MainWindow) {
+        if self.tasks.contains_key(&id) {
+            self.selected_task_id = Some(id);
+            self.refresh_counts(window);
+            self.update_inspector(window);
+        }
+    }
+
     pub fn toggle_selection(&mut self, id: i64, window: &MainWindow) {
         if let Some(record) = self.tasks.get_mut(&id) {
             record.is_selected = !record.is_selected;
@@ -479,6 +523,36 @@ impl TaskStore {
         self.selected_task_id = Some(id);
         self.refresh_counts(window);
         self.update_inspector(window);
+    }
+
+    /// Moves focus up or down across visible filtered rows for keyboard navigation.
+    pub fn move_focus(&mut self, delta: i32, window: &MainWindow) {
+        let count = self.slint_model.row_count();
+        if count == 0 {
+            return;
+        }
+        let current_idx = self
+            .selected_task_id
+            .and_then(|id| find_row_index(&self.slint_model, id));
+        let next_idx = match current_idx {
+            Some(idx) => ((idx as i32 + delta).clamp(0, (count - 1) as i32)) as usize,
+            None if delta < 0 => count - 1,
+            None => 0,
+        };
+        if let Some(row) = self.slint_model.row_data(next_idx) {
+            if let Ok(id) = row.id.parse::<i64>() {
+                self.focus_task(id, window);
+            }
+        }
+    }
+
+    /// Resets sidebar category and search query filters back to All Tasks.
+    pub fn clear_filters(&mut self, window: &MainWindow) {
+        self.active_filter = "All Tasks".to_string();
+        self.search_query.clear();
+        window.set_active_category("All Tasks".into());
+        window.set_search_query("".into());
+        self.rebuild_slint_model(window);
     }
 
     #[allow(dead_code)]
@@ -544,6 +618,11 @@ impl TaskStore {
         window.set_count_completed(completed);
         window.set_count_failed(failed);
         window.set_selected_count(selected);
+        window.set_focused_task_id(
+            self.selected_task_id
+                .map(|id| SharedString::from(id.to_string()))
+                .unwrap_or_default(),
+        );
     }
 
     pub fn update_inspector(&self, window: &MainWindow) {

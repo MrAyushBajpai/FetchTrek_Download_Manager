@@ -24,6 +24,7 @@ fn create_initial_mock_summaries() -> Vec<TaskSummary> {
             speed_bps: 18_400_000,
             status: TaskState::Transferring,
             progress_percent: 65.2,
+            protocol: "http".to_string(),
         },
         TaskSummary {
             id: 2,
@@ -36,6 +37,7 @@ fn create_initial_mock_summaries() -> Vec<TaskSummary> {
             speed_bps: 12_100_000,
             status: TaskState::Transferring,
             progress_percent: 28.0,
+            protocol: "http".to_string(),
         },
         TaskSummary {
             id: 3,
@@ -48,6 +50,7 @@ fn create_initial_mock_summaries() -> Vec<TaskSummary> {
             speed_bps: 0,
             status: TaskState::Paused,
             progress_percent: 45.0,
+            protocol: "http".to_string(),
         },
         TaskSummary {
             id: 4,
@@ -60,6 +63,7 @@ fn create_initial_mock_summaries() -> Vec<TaskSummary> {
             speed_bps: 0,
             status: TaskState::Queued,
             progress_percent: 0.0,
+            protocol: "http".to_string(),
         },
         TaskSummary {
             id: 5,
@@ -73,8 +77,92 @@ fn create_initial_mock_summaries() -> Vec<TaskSummary> {
             speed_bps: 0,
             status: TaskState::Completed,
             progress_percent: 100.0,
+            protocol: "http".to_string(),
         },
     ]
+}
+
+fn to_slint_settings(s: &config::UserSettingsData) -> UserSettingsData {
+    UserSettingsData {
+        theme_mode: s.theme_mode,
+        reduce_motion: s.reduce_motion,
+        start_on_boot: s.start_on_boot,
+        minimize_to_tray: s.minimize_to_tray,
+        show_notifications: s.show_notifications,
+        default_download_path: s.default_download_path.clone().into(),
+        sparse_preallocation: s.sparse_preallocation,
+        cursor_rewind_kb: s.cursor_rewind_kb,
+        global_speed_limit_mb: s.global_speed_limit_mb,
+        max_active_tasks: s.max_active_tasks,
+        default_connections: s.default_connections,
+    }
+}
+
+fn apply_ui_settings(win: &MainWindow, settings: &config::UserSettingsData) {
+    win.global::<DesignTokens>()
+        .set_theme_mode(settings.theme_mode);
+    win.global::<DesignTokens>()
+        .set_reduce_motion(settings.reduce_motion);
+    let limit_mb = settings.global_speed_limit_mb.max(0);
+    win.set_active_speed_limit_mb(limit_mb);
+    win.set_is_throttled(limit_mb > 0);
+}
+
+fn non_empty_opt(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[derive(Default)]
+struct SubmitTaskSpec<'a> {
+    url: &'a str,
+    dest_dir: &'a str,
+    explicit_filename: Option<&'a str>,
+    connections: Option<usize>,
+    user_agent: Option<String>,
+    referer: Option<String>,
+    cookies: Option<String>,
+}
+
+fn submit_url_task(cmd_tx: &tokio::sync::mpsc::Sender<UiCommand>, spec: SubmitTaskSpec<'_>) {
+    let url = spec.url.trim().to_string();
+    if url.is_empty() {
+        return;
+    }
+
+    let explicit = spec
+        .explicit_filename
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let filename = if let Some(name) = explicit {
+        Some(name.to_string())
+    } else if url.starts_with("magnet:?") {
+        None
+    } else {
+        url.rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.split('?').next().unwrap_or(s).to_string())
+    };
+    let task_name = filename
+        .clone()
+        .unwrap_or_else(|| "download.bin".to_string());
+    let dest_path =
+        config::resolve_destination_file_path(spec.dest_dir.trim(), &task_name, explicit.is_some());
+
+    let _ = cmd_tx.try_send(UiCommand::AddTask {
+        url,
+        destination_path: Some(dest_path),
+        filename,
+        connections: spec.connections,
+        user_agent: spec.user_agent,
+        referer: spec.referer,
+        cookies: spec.cookies,
+    });
 }
 
 fn reveal_in_file_manager(path: &str) {
@@ -110,23 +198,11 @@ fn main() -> Result<(), slint::PlatformError> {
     main_window.set_daemon_status("Connecting...".into());
     init_store(tasks_model);
 
-    // Load persisted settings and synchronize Slint model
+    // Load persisted settings and synchronize Slint tokens + model
     let initial_settings = config::load_settings();
     let current_settings = Arc::new(RwLock::new(initial_settings.clone()));
-
-    let slint_settings = UserSettingsData {
-        theme_mode: initial_settings.theme_mode,
-        start_on_boot: initial_settings.start_on_boot,
-        minimize_to_tray: initial_settings.minimize_to_tray,
-        show_notifications: initial_settings.show_notifications,
-        default_download_path: initial_settings.default_download_path.clone().into(),
-        sparse_preallocation: initial_settings.sparse_preallocation,
-        cursor_rewind_kb: initial_settings.cursor_rewind_kb,
-        global_speed_limit_mb: initial_settings.global_speed_limit_mb,
-        max_active_tasks: initial_settings.max_active_tasks,
-        default_connections: initial_settings.default_connections,
-    };
-    main_window.set_settings_data(slint_settings);
+    main_window.set_settings_data(to_slint_settings(&initial_settings));
+    apply_ui_settings(&main_window, &initial_settings);
 
     // Intercept window close request for minimize-to-tray lifecycle
     {
@@ -147,7 +223,6 @@ fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
     let load_mock_data = args.iter().any(|a| a == "--mock-data" || a == "--demo");
 
-    // Seed mock data only when explicitly requested via --mock-data / --demo flag (FT-QA-018)
     if load_mock_data {
         with_store_mut(|st| {
             st.set_initial_tasks(create_initial_mock_summaries(), &main_window);
@@ -165,6 +240,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let cur_dest = initial_settings.default_download_path.clone();
         main_window.set_add_form_data(AddTaskFormData {
             url: "https://releases.ubuntu.com/24.04/ubuntu-24.04-desktop-amd64.iso".into(),
+            torrent_source: "".into(),
+            batch_urls: "".into(),
+            import_file_path: "".into(),
             destination_path: cur_dest.into(),
             filename: "ubuntu-24.04-desktop-amd64.iso".into(),
             connections: 4,
@@ -172,6 +250,7 @@ fn main() -> Result<(), slint::PlatformError> {
             user_agent: "".into(),
             cookies: "".into(),
             store_in_vault: true,
+            active_tab: 0,
         });
         main_window.set_show_add_modal(true);
     } else if args.iter().any(|a| a == "--show-settings-modal") {
@@ -179,6 +258,11 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     let bridge = ipc_bridge::start_ipc_bridge(main_window.as_weak());
+    if initial_settings.global_speed_limit_mb > 0 {
+        let _ = bridge.command_tx.try_send(UiCommand::SetSpeedLimit(
+            (initial_settings.global_speed_limit_mb as u64) * 1024 * 1024,
+        ));
+    }
 
     // Initialize System Tray
     {
@@ -217,7 +301,21 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Row selection toggle & inspector focus
+    // Row click focuses inspector without flipping batch checkbox
+    {
+        let weak_win = main_window.as_weak();
+        main_window.on_row_focused(move |id_str| {
+            if let Ok(id) = id_str.parse::<i64>() {
+                if let Some(win) = weak_win.upgrade() {
+                    with_store_mut(|st| {
+                        st.focus_task(id, &win);
+                    });
+                }
+            }
+        });
+    }
+
+    // Checkbox / Ctrl+Click toggles batch selection
     {
         let weak_win = main_window.as_weak();
         main_window.on_row_selected(move |id_str| {
@@ -231,7 +329,19 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Row toggle pause / resume
+    // Up / Down arrow key navigation
+    {
+        let weak_win = main_window.as_weak();
+        main_window.on_row_move_focus(move |delta| {
+            if let Some(win) = weak_win.upgrade() {
+                with_store_mut(|st| {
+                    st.move_focus(delta, &win);
+                });
+            }
+        });
+    }
+
+    // Row toggle pause / resume / retry
     {
         let cmd_tx = bridge.command_tx.clone();
         main_window.on_row_toggle_pause_resume(move |id_str| {
@@ -254,7 +364,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Row delete
+    // Row delete / remove
     {
         let cmd_tx = bridge.command_tx.clone();
         let weak_win = main_window.as_weak();
@@ -289,17 +399,15 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Inspector open folder
+    // Inspector open folder & copy URL
     main_window.on_open_folder_clicked(move |path| {
         reveal_in_file_manager(&path);
     });
-
-    // Inspector copy URL to system clipboard (FT-QA-019)
     main_window.on_copy_url_clicked(move |url| {
         clipboard::write_clipboard_text(&url);
     });
 
-    // Batch resume
+    // Batch actions
     {
         let cmd_tx = bridge.command_tx.clone();
         main_window.on_batch_resume_clicked(move || {
@@ -309,8 +417,6 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
-
-    // Batch pause
     {
         let cmd_tx = bridge.command_tx.clone();
         main_window.on_batch_pause_clicked(move || {
@@ -320,8 +426,6 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
-
-    // Batch delete
     {
         let cmd_tx = bridge.command_tx.clone();
         let weak_win = main_window.as_weak();
@@ -340,8 +444,6 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
-
-    // Deselect all
     {
         let weak_win = main_window.as_weak();
         main_window.on_deselect_all_clicked(move || {
@@ -349,6 +451,28 @@ fn main() -> Result<(), slint::PlatformError> {
                 with_store_mut(|st| {
                     st.deselect_all(&win);
                 });
+            }
+        });
+    }
+
+    // Header Speed Limiter Toggle
+    {
+        let weak_win = main_window.as_weak();
+        let cmd_tx = bridge.command_tx.clone();
+        main_window.on_toggle_speed_limiter(move || {
+            if let Some(win) = weak_win.upgrade() {
+                if win.get_is_throttled() {
+                    let limit_mb = if win.get_active_speed_limit_mb() > 0 {
+                        win.get_active_speed_limit_mb()
+                    } else {
+                        5
+                    };
+                    win.set_active_speed_limit_mb(limit_mb);
+                    let _ =
+                        cmd_tx.try_send(UiCommand::SetSpeedLimit((limit_mb as u64) * 1024 * 1024));
+                } else {
+                    let _ = cmd_tx.try_send(UiCommand::SetSpeedLimit(0));
+                }
             }
         });
     }
@@ -370,6 +494,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 let detected_url = clipboard::inspect_clipboard_for_url().unwrap_or_default();
                 let form = AddTaskFormData {
                     url: detected_url.into(),
+                    torrent_source: "".into(),
+                    batch_urls: "".into(),
+                    import_file_path: "".into(),
                     destination_path: cur_dest.into(),
                     filename: "".into(),
                     connections: cur_conns,
@@ -377,7 +504,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     user_agent: "".into(),
                     cookies: "".into(),
                     store_in_vault: true,
+                    active_tab: 0,
                 };
+                win.set_import_preview_count(0);
                 win.set_add_form_data(form);
                 win.set_show_add_modal(true);
             }
@@ -398,14 +527,56 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Modal Browse Path
+    // Modal Browse Path (native OS folder picker)
     {
         let weak_win = main_window.as_weak();
         main_window.on_add_modal_browse_path(move || {
-            if let Some(win) = weak_win.upgrade() {
-                let mut data = win.get_add_form_data();
-                data.destination_path = config::get_default_download_dir().into();
-                win.set_add_form_data(data);
+            if let Some(folder) = config::pick_folder_dialog("Select Save Directory") {
+                if let Some(win) = weak_win.upgrade() {
+                    let mut data = win.get_add_form_data();
+                    data.destination_path = folder.into();
+                    win.set_add_form_data(data);
+                }
+            }
+        });
+    }
+
+    // Modal Browse .torrent
+    {
+        let weak_win = main_window.as_weak();
+        main_window.on_add_modal_browse_torrent(move || {
+            if let Some(file) = config::pick_file_dialog(
+                "Select Torrent File",
+                "Torrent Files (*.torrent)",
+                "*.torrent",
+            ) {
+                if let Some(win) = weak_win.upgrade() {
+                    let mut data = win.get_add_form_data();
+                    data.torrent_source = file.into();
+                    win.set_add_form_data(data);
+                }
+            }
+        });
+    }
+
+    // Modal Browse URL list file
+    {
+        let weak_win = main_window.as_weak();
+        main_window.on_add_modal_browse_import_file(move || {
+            if let Some(file) = config::pick_file_dialog(
+                "Select URL List File",
+                "Text Lists (*.txt;*.urls;*.list)",
+                "*.txt;*.urls;*.list",
+            ) {
+                let count = std::fs::read_to_string(&file)
+                    .map(|raw| config::parse_urls_from_text(&raw).len() as i32)
+                    .unwrap_or(0);
+                if let Some(win) = weak_win.upgrade() {
+                    let mut data = win.get_add_form_data();
+                    data.import_file_path = file.into();
+                    win.set_add_form_data(data);
+                    win.set_import_preview_count(count);
+                }
             }
         });
     }
@@ -420,47 +591,71 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Modal Submit
+    // Modal Submit (handles all 4 tabs cleanly)
     {
         let weak_win = main_window.as_weak();
         let cmd_tx = bridge.command_tx.clone();
         main_window.on_add_modal_submit(move |form| {
             if let Some(win) = weak_win.upgrade() {
                 win.set_show_add_modal(false);
-                let url = form.url.trim().to_string();
-                if !url.is_empty() {
-                    let explicit_filename = form.filename.trim();
-                    let filename = if explicit_filename.is_empty() {
-                        url.rsplit('/')
-                            .next()
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.split('?').next().unwrap_or(s).to_string())
-                    } else {
-                        Some(explicit_filename.to_string())
-                    };
-                    let task_name = filename
-                        .clone()
-                        .unwrap_or_else(|| "download.bin".to_string());
-                    let dest_path = config::resolve_destination_file_path(
-                        form.destination_path.trim(),
-                        &task_name,
-                        !explicit_filename.is_empty(),
-                    );
-                    let dest = Some(dest_path.clone());
-                    let conns = Some(form.connections as usize);
-
-                    let _ = cmd_tx.try_send(UiCommand::AddTask {
-                        url,
-                        destination_path: dest,
-                        filename,
-                        connections: conns,
-                    });
+                let conns = Some(form.connections.max(1) as usize);
+                match form.active_tab {
+                    0 => submit_url_task(
+                        &cmd_tx,
+                        SubmitTaskSpec {
+                            url: &form.url,
+                            dest_dir: &form.destination_path,
+                            explicit_filename: Some(&form.filename),
+                            connections: conns,
+                            user_agent: non_empty_opt(&form.user_agent),
+                            referer: non_empty_opt(&form.referer),
+                            cookies: non_empty_opt(&form.cookies),
+                        },
+                    ),
+                    1 => submit_url_task(
+                        &cmd_tx,
+                        SubmitTaskSpec {
+                            url: &form.torrent_source,
+                            dest_dir: &form.destination_path,
+                            connections: conns,
+                            ..Default::default()
+                        },
+                    ),
+                    2 => {
+                        for url in config::parse_urls_from_text(&form.batch_urls) {
+                            submit_url_task(
+                                &cmd_tx,
+                                SubmitTaskSpec {
+                                    url: &url,
+                                    dest_dir: &form.destination_path,
+                                    connections: conns,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    3 => {
+                        if let Ok(raw) = std::fs::read_to_string(form.import_file_path.trim()) {
+                            for url in config::parse_urls_from_text(&raw) {
+                                submit_url_task(
+                                    &cmd_tx,
+                                    SubmitTaskSpec {
+                                        url: &url,
+                                        dest_dir: &form.destination_path,
+                                        connections: conns,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         });
     }
 
-    // Resume All
+    // Resume All / Pause All
     {
         let cmd_tx = bridge.command_tx.clone();
         main_window.on_resume_all_clicked(move || {
@@ -470,8 +665,6 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
-
-    // Pause All
     {
         let cmd_tx = bridge.command_tx.clone();
         main_window.on_pause_all_clicked(move || {
@@ -485,19 +678,46 @@ fn main() -> Result<(), slint::PlatformError> {
     // Open Settings Modal
     {
         let weak_win = main_window.as_weak();
+        let settings_ref = current_settings.clone();
         main_window.on_settings_clicked(move || {
             if let Some(win) = weak_win.upgrade() {
+                if let Ok(saved) = settings_ref.read() {
+                    win.set_settings_data(to_slint_settings(&saved));
+                }
                 win.set_show_settings_modal(true);
             }
         });
     }
 
-    // Settings Modal Cancel
+    // Live theme & reduce-motion preview inside Settings
     {
         let weak_win = main_window.as_weak();
+        main_window.on_settings_live_theme_changed(move |mode| {
+            if let Some(win) = weak_win.upgrade() {
+                win.global::<DesignTokens>().set_theme_mode(mode);
+            }
+        });
+    }
+    {
+        let weak_win = main_window.as_weak();
+        main_window.on_settings_live_reduce_motion_changed(move |rm| {
+            if let Some(win) = weak_win.upgrade() {
+                win.global::<DesignTokens>().set_reduce_motion(rm);
+            }
+        });
+    }
+
+    // Settings Modal Cancel (restores saved theme + reduce_motion)
+    {
+        let weak_win = main_window.as_weak();
+        let settings_ref = current_settings.clone();
         main_window.on_settings_modal_cancel(move || {
             if let Some(win) = weak_win.upgrade() {
                 win.set_show_settings_modal(false);
+                if let Ok(saved) = settings_ref.read() {
+                    win.set_settings_data(to_slint_settings(&saved));
+                    apply_ui_settings(&win, &saved);
+                }
             }
         });
     }
@@ -506,21 +726,26 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let weak_win = main_window.as_weak();
         let settings_ref = current_settings.clone();
+        let cmd_tx = bridge.command_tx.clone();
         main_window.on_settings_modal_save(move |data| {
             if let Some(win) = weak_win.upgrade() {
                 win.set_show_settings_modal(false);
                 let updated = config::UserSettingsData {
                     theme_mode: data.theme_mode,
+                    reduce_motion: data.reduce_motion,
                     start_on_boot: data.start_on_boot,
                     minimize_to_tray: data.minimize_to_tray,
                     show_notifications: data.show_notifications,
                     default_download_path: data.default_download_path.to_string(),
                     sparse_preallocation: data.sparse_preallocation,
                     cursor_rewind_kb: data.cursor_rewind_kb,
-                    global_speed_limit_mb: data.global_speed_limit_mb,
-                    max_active_tasks: data.max_active_tasks,
-                    default_connections: data.default_connections,
+                    global_speed_limit_mb: data.global_speed_limit_mb.max(0),
+                    max_active_tasks: data.max_active_tasks.clamp(1, 16),
+                    default_connections: data.default_connections.clamp(1, 32),
                 };
+                apply_ui_settings(&win, &updated);
+                let bytes_per_sec = (updated.global_speed_limit_mb as u64) * 1024 * 1024;
+                let _ = cmd_tx.try_send(UiCommand::SetSpeedLimit(bytes_per_sec));
                 let _ = config::save_settings(&updated);
                 if let Ok(mut lock) = settings_ref.write() {
                     *lock = updated;
@@ -529,19 +754,21 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Settings Modal Browse Path
+    // Settings Modal Browse Path (native OS folder picker)
     {
         let weak_win = main_window.as_weak();
         main_window.on_settings_modal_browse_path(move || {
-            if let Some(win) = weak_win.upgrade() {
-                let mut data = win.get_settings_data();
-                data.default_download_path = config::get_default_download_dir().into();
-                win.set_settings_data(data);
+            if let Some(folder) = config::pick_folder_dialog("Select Default Download Directory") {
+                if let Some(win) = weak_win.upgrade() {
+                    let mut data = win.get_settings_data();
+                    data.default_download_path = folder.into();
+                    win.set_settings_data(data);
+                }
             }
         });
     }
 
-    // Search query updated (FT-QA-017)
+    // Search, Sidebar Filters, and Empty State Reset
     {
         let weak_win = main_window.as_weak();
         main_window.on_search_query_changed(move |query| {
@@ -552,14 +779,22 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
-
-    // Sidebar filter category selected (FT-QA-017)
     {
         let weak_win = main_window.as_weak();
         main_window.on_filter_category_selected(move |category| {
             if let Some(win) = weak_win.upgrade() {
                 with_store_mut(|st| {
                     st.set_filter(&category, &win);
+                });
+            }
+        });
+    }
+    {
+        let weak_win = main_window.as_weak();
+        main_window.on_empty_clear_filters_clicked(move || {
+            if let Some(win) = weak_win.upgrade() {
+                with_store_mut(|st| {
+                    st.clear_filters(&win);
                 });
             }
         });

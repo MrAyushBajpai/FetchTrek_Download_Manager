@@ -1,34 +1,65 @@
 import { DesignTokens } from "tokens.slint";
+import { VectorIcon } from "icons.slint";
 
 component SidebarItem inherits Rectangle {
     in property <string> text;
-    in property <string> icon;
+    in property <string> icon_name;
     in property <int> badge_count: -1;
     in property <color> badge_color: DesignTokens.text-secondary;
     in property <bool> is_selected: false;
     callback clicked();
 
-    height: 34px;
-    border-radius: 4px;
+    height: 36px;
+    border-radius: 7px;
     background: root.is_selected ? DesignTokens.surface-selected :
-                item_touch.has-hover ? DesignTokens.surface-hover : #00000000;
+                item_touch.has-hover ? DesignTokens.surface-hover : transparent;
 
-    item_touch := TouchArea {
-        clicked => { root.clicked(); }
+    animate background {
+        duration: DesignTokens.anim_fast;
+        easing: ease-out;
+    }
+
+    if item_focus.has-focus : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        border-radius: 7px;
+        border-width: 2px;
+        border-color: DesignTokens.border-focus;
+    }
+
+    item_focus := FocusScope {
+        accessible-role: tab;
+        accessible-label: root.badge_count >= 0 ? (root.text + " (" + root.badge_count + ")") : root.text;
+        accessible-checked: root.is_selected;
+        accessible-action-default => { root.clicked(); }
+
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+
+        item_touch := TouchArea {
+            clicked => { root.clicked(); }
+        }
     }
 
     if root.is_selected : Rectangle {
         x: 0px;
-        y: 4px;
-        width: 2px;
-        height: parent.height - 8px;
-        border-radius: 1px;
+        y: 6px;
+        width: 3px;
+        height: parent.height - 12px;
+        border-radius: 1.5px;
         background: DesignTokens.primary-blue;
     }
 
     HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 12px;
+        padding-left: 12px;
+        padding-right: 10px;
         spacing: 10px;
         alignment: space-between;
 
@@ -36,18 +67,20 @@ component SidebarItem inherits Rectangle {
             spacing: 10px;
             alignment: start;
 
-            Text {
-                text: root.icon;
-                font-size: 13px;
-                font-family: "Segoe UI Symbol";
-                font-weight: 700;
-                color: root.is_selected ? DesignTokens.primary-blue : DesignTokens.text-secondary;
-                vertical-alignment: center;
+            VerticalLayout {
+                alignment: center;
+                VectorIcon {
+                    name: root.icon_name;
+                    icon_color: root.is_selected ? DesignTokens.primary-blue : DesignTokens.text-secondary;
+                    icon_size: 14px;
+                    stroke_width: 1.9;
+                }
             }
 
             Text {
                 text: root.text;
                 font-size: 13px;
+                font-family: DesignTokens.font-sans;
                 font-weight: root.is_selected ? 700 : 500;
                 color: root.is_selected ? DesignTokens.text-primary : DesignTokens.text-secondary;
                 vertical-alignment: center;
@@ -57,18 +90,27 @@ component SidebarItem inherits Rectangle {
         if root.badge_count >= 0 : VerticalLayout {
             alignment: center;
             Rectangle {
-                width: 26px;
-                height: 18px;
-                border-radius: 9px;
-                background: root.is_selected ? DesignTokens.primary-blue.with-alpha(0.2) : DesignTokens.surface-input;
+                min-width: 26px;
+                height: 20px;
+                border-radius: 10px;
+                background: root.is_selected ? DesignTokens.primary-blue.with-alpha(DesignTokens.is_light ? 0.14 : 0.22) : DesignTokens.surface-card;
+                border-width: 1px;
+                border-color: root.is_selected ? DesignTokens.primary-blue.with-alpha(0.35) : DesignTokens.border-hairline;
 
-                Text {
-                    text: root.badge_count;
-                    font-size: 10px;
-                    font-weight: 700;
-                    color: root.is_selected ? DesignTokens.primary-blue : root.badge_color;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    alignment: center;
+
+                    Text {
+                        text: root.badge_count;
+                        font-size: 11px;
+                        font-family: DesignTokens.font-mono;
+                        font-weight: 700;
+                        color: root.is_selected ? DesignTokens.primary-blue : root.badge_color;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }
@@ -76,7 +118,7 @@ component SidebarItem inherits Rectangle {
 }
 
 export component Sidebar inherits Rectangle {
-    width: 220px;
+    width: 224px;
     background: DesignTokens.surface-sidebar;
 
     in-out property <string> selected_category: "All Tasks";
@@ -105,17 +147,31 @@ export component Sidebar inherits Rectangle {
     VerticalLayout {
         padding-top: 14px;
         padding-bottom: 12px;
-        padding-left: 8px;
-        padding-right: 8px;
-        spacing: 16px;
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 18px;
 
         // Status Categories
         VerticalLayout {
+            alignment: start;
             spacing: 2px;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-bottom: 4px;
+                Text {
+                    text: "TRANSFERS";
+                    font-size: 11px;
+                    font-family: DesignTokens.font-sans;
+                    font-weight: 700;
+                    letter-spacing: 0.6px;
+                    color: DesignTokens.text-muted;
+                }
+            }
 
             SidebarItem {
                 text: "All Tasks";
-                icon: "≡";
+                icon_name: "list";
                 badge_count: root.count_all;
                 badge_color: DesignTokens.text-secondary;
                 is_selected: root.selected_category == "All Tasks";
@@ -127,7 +183,7 @@ export component Sidebar inherits Rectangle {
 
             SidebarItem {
                 text: "Downloading";
-                icon: "↓";
+                icon_name: "download";
                 badge_count: root.count_downloading;
                 badge_color: DesignTokens.primary-blue;
                 is_selected: root.selected_category == "Downloading";
@@ -139,7 +195,7 @@ export component Sidebar inherits Rectangle {
 
             SidebarItem {
                 text: "Paused";
-                icon: "❚❚";
+                icon_name: "pause";
                 badge_count: root.count_paused;
                 badge_color: DesignTokens.status-yellow;
                 is_selected: root.selected_category == "Paused";
@@ -151,7 +207,7 @@ export component Sidebar inherits Rectangle {
 
             SidebarItem {
                 text: "Completed";
-                icon: "✓";
+                icon_name: "check";
                 badge_count: root.count_completed;
                 badge_color: DesignTokens.status-green;
                 is_selected: root.selected_category == "Completed";
@@ -163,7 +219,7 @@ export component Sidebar inherits Rectangle {
 
             SidebarItem {
                 text: "Failed";
-                icon: "!";
+                icon_name: "alert";
                 badge_count: root.count_failed;
                 badge_color: DesignTokens.status-red;
                 is_selected: root.selected_category == "Failed";
@@ -176,24 +232,26 @@ export component Sidebar inherits Rectangle {
 
         // Protocol Categories
         VerticalLayout {
+            alignment: start;
             spacing: 2px;
 
             HorizontalLayout {
-                padding-left: 14px;
+                padding-left: 12px;
                 padding-bottom: 4px;
 
                 Text {
                     text: "PROTOCOLS";
-                    font-size: 10px;
+                    font-size: 11px;
+                    font-family: DesignTokens.font-sans;
                     font-weight: 700;
-                    letter-spacing: 0.8px;
+                    letter-spacing: 0.6px;
                     color: DesignTokens.text-muted;
                 }
             }
 
             SidebarItem {
                 text: "Direct HTTP/S";
-                icon: "↔";
+                icon_name: "globe";
                 is_selected: root.selected_category == "Direct HTTP/S";
                 clicked => {
                     root.selected_category = "Direct HTTP/S";
@@ -203,7 +261,7 @@ export component Sidebar inherits Rectangle {
 
             SidebarItem {
                 text: "Media Streams";
-                icon: "▷";
+                icon_name: "stream";
                 is_selected: root.selected_category == "Media Streams";
                 clicked => {
                     root.selected_category = "Media Streams";
@@ -213,7 +271,7 @@ export component Sidebar inherits Rectangle {
 
             SidebarItem {
                 text: "BitTorrent";
-                icon: "⋈";
+                icon_name: "swarm";
                 is_selected: root.selected_category == "BitTorrent";
                 clicked => {
                     root.selected_category = "BitTorrent";
@@ -225,10 +283,10 @@ export component Sidebar inherits Rectangle {
         // Spacer to push bottom bar down
         Rectangle {}
 
-        // Bottom Bandwidth Bar & Daemon Pill
+        // Bottom Bandwidth Bar & Daemon Status Pill
         Rectangle {
             background: DesignTokens.surface-card;
-            border-radius: 6px;
+            border-radius: 8px;
             border-width: 1px;
             border-color: DesignTokens.border-hairline;
 
@@ -238,14 +296,15 @@ export component Sidebar inherits Rectangle {
 
                 Rectangle {
                     background: DesignTokens.surface-inset;
-                    border-radius: 4px;
+                    border-radius: 5px;
                     border-width: 1px;
                     border-color: DesignTokens.border-hairline;
-                    height: 24px;
+                    height: 26px;
 
                     Text {
-                        text: "↓ " + root.download_speed + "  ↑ " + root.upload_speed;
+                        text: "↓ " + root.download_speed + "   ↑ " + root.upload_speed;
                         font-size: 11px;
+                        font-family: DesignTokens.font-mono;
                         font-weight: 600;
                         color: DesignTokens.text-primary;
                         horizontal-alignment: center;
@@ -259,17 +318,19 @@ export component Sidebar inherits Rectangle {
 
                     VerticalLayout {
                         alignment: center;
-                        Rectangle {
-                            width: 6px;
-                            height: 6px;
-                            border-radius: 3px;
-                            background: root.daemon_status_color;
+                        VectorIcon {
+                            name: root.daemon_status == "Connected" ? "check" :
+                                  root.daemon_status == "Connecting..." ? "clock" : "alert";
+                            icon_color: root.daemon_status_color;
+                            icon_size: 12px;
+                            stroke_width: 2.2;
                         }
                     }
 
                     Text {
-                        text: root.daemon_status;
-                        font-size: 10px;
+                        text: "Daemon: " + root.daemon_status;
+                        font-size: 11px;
+                        font-family: DesignTokens.font-sans;
                         font-weight: 600;
                         color: root.daemon_status_color;
                         vertical-alignment: center;

@@ -1,26 +1,54 @@
+import { Palette } from "std-widgets.slint";
+
 export global DesignTokens {
-    out property <color> surface-void: #0a0d12;
-    out property <color> surface-sidebar: #0d1117;
-    out property <color> surface-card: #131821;
-    out property <color> surface-input: #090d13;
-    out property <color> surface-hover: #18202c;
-    out property <color> surface-selected: #162135;
-    out property <color> surface-inset: #080b10;
+    // 0: Auto (OS), 1: Dark (Default), 2: Light, 3: AMOLED Black
+    in-out property <int> theme_mode: 1;
+    in-out property <bool> reduce_motion: false;
 
-    out property <color> surface-table-header: #0d121a;
+    out property <bool> is_light: theme_mode == 2 || (theme_mode == 0 && Palette.color-scheme == ColorScheme.light);
+    out property <bool> is_amoled: theme_mode == 3 && !is_light;
 
-    out property <color> primary-blue: #1d7bf2;
-    out property <color> primary-blue-hover: #1664c7;
-    out property <color> status-green: #10b981;
-    out property <color> status-amber: #f59e0b;
-    out property <color> status-yellow: #eab308;
-    out property <color> status-red: #ef4444;
-    out property <color> text-muted: #64748b;
+    // Motion durations respecting Reduce Motion accessibility setting
+    out property <duration> anim_fast: reduce_motion ? 0ms : 90ms;
+    out property <duration> anim_normal: reduce_motion ? 0ms : 160ms;
 
-    out property <color> text-primary: #f1f5f9;
-    out property <color> text-secondary: #94a3b8;
+    // Layered neutral surfaces (Apple macOS Utility Craft)
+    out property <color> surface-void: is_light ? #f5f5f7 : (is_amoled ? #000000 : #141416);
+    out property <color> surface-sidebar: is_light ? #eceeef : (is_amoled ? #0a0a0c : #1b1b1e);
+    out property <color> surface-card: is_light ? #ffffff : (is_amoled ? #121215 : #222226);
+    out property <color> surface-input: is_light ? #f9fafb : (is_amoled ? #08080a : #17171a);
+    out property <color> surface-hover: is_light ? #e4e7ec : (is_amoled ? #1c1c21 : #2c2c32);
+    out property <color> surface-selected: is_light ? #dfeeff : (is_amoled ? #15253a : #1d2d44);
+    out property <color> surface-inset: is_light ? #e8ebef : (is_amoled ? #08080a : #161619);
+    out property <color> surface-table-header: is_light ? #f0f2f5 : (is_amoled ? #0d0d10 : #19191c);
+    out property <color> scrim-backdrop: is_light ? #000000.with-alpha(0.32) : #000000.with-alpha(0.62);
 
-    out property <color> border-hairline: #ffffff.with-alpha(0.08);
-    out property <color> border-focus: #ffffff.with-alpha(0.14);
-    out property <color> border-selected: #1d7bf2;
+    // Accent roles (WCAG AA >= 4.5:1 on both filled primary buttons and text links)
+    out property <color> accent-fill: is_light ? #005ec4 : #0a68d8;
+    out property <color> accent-fill-hover: is_light ? #004ea3 : #0959ba;
+    out property <color> primary-blue: is_light ? #0055b8 : #58a6ff;
+    out property <color> primary-blue-hover: is_light ? #004494 : #79b8ff;
+
+    // Semantic state tokens (WCAG AA >= 4.5:1 text contrast on card/pill backgrounds)
+    out property <color> status-green: is_light ? #047857 : #34d399;
+    out property <color> status-amber: is_light ? #9a4d00 : #fbbf24;
+    out property <color> status-yellow: is_light ? #854d0e : #facc15;
+    out property <color> status-red: is_light ? #c81e1e : #f87171;
+    out property <color> status-red-fill: is_light ? #b91c1c : #b91c1c;
+
+    // Text hierarchy (WCAG AA >= 4.5:1 across all surfaces)
+    out property <color> text-primary: is_light ? #1d1d1f : #f5f5f7;
+    out property <color> text-secondary: is_light ? #4b5563 : #c4c6ce;
+    out property <color> text-muted: is_light ? #5c6370 : #9699a4;
+    out property <color> text-on-accent: #ffffff;
+
+    // Structural hairlines & WCAG 1.4.11 >= 3:1 control/focus boundaries
+    out property <color> border-hairline: is_light ? #000000.with-alpha(0.10) : #ffffff.with-alpha(0.11);
+    out property <color> border-control: is_light ? #767c87 : #6b6e7a;
+    out property <color> border-focus: is_light ? #005ec4 : #60a5fa;
+    out property <color> border-selected: is_light ? #0055b8 : #58a6ff;
+
+    // Consistent system fonts
+    out property <string> font-sans: "Segoe UI Variable, Segoe UI, sans-serif";
+    out property <string> font-mono: "Cascadia Mono, Consolas, monospace";
 }

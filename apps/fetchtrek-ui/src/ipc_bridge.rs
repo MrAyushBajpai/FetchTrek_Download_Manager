@@ -22,6 +22,9 @@ pub enum UiCommand {
         destination_path: Option<String>,
         filename: Option<String>,
         connections: Option<usize>,
+        user_agent: Option<String>,
+        referer: Option<String>,
+        cookies: Option<String>,
     },
     PauseTask(i64),
     ResumeTask(i64),
@@ -29,6 +32,7 @@ pub enum UiCommand {
         task_id: i64,
         delete_file: bool,
     },
+    SetSpeedLimit(u64),
     PauseAll,
     ResumeAll,
 }
@@ -215,15 +219,18 @@ async fn handle_ui_command(
             destination_path,
             filename,
             connections,
+            user_agent,
+            referer,
+            cookies,
         } => vec![IpcRequest::AddTask {
             url,
             destination_path,
             filename,
             connections,
             headers: None,
-            cookies: None,
-            user_agent: None,
-            referer: None,
+            cookies,
+            user_agent,
+            referer,
         }],
         UiCommand::PauseTask(task_id) => vec![IpcRequest::PauseTask { task_id }],
         UiCommand::ResumeTask(task_id) => vec![IpcRequest::ResumeTask { task_id }],
@@ -234,6 +241,9 @@ async fn handle_ui_command(
             task_id,
             delete_file,
         }],
+        UiCommand::SetSpeedLimit(bytes_per_sec) => {
+            vec![IpcRequest::SetSpeedLimit { bytes_per_sec }]
+        }
         UiCommand::PauseAll => vec![],
         UiCommand::ResumeAll => vec![],
     };

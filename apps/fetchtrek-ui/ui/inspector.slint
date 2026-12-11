@@ -1,4 +1,5 @@
 import { DesignTokens } from "tokens.slint";
+import { VectorIcon } from "icons.slint";
 import { SmoothProgressBar } from "progress_bar.slint";
 import { StatusPill, TaskDisplayStatus } from "status_pill.slint";
 import { ChunkMap, ChunkSlice, WorkerCursor } from "chunk_map.slint";
@@ -29,28 +30,88 @@ export struct InspectorDetails {
 component InspectorTile inherits Rectangle {
     in property <string> label;
     background: DesignTokens.surface-card;
-    border-radius: 6px;
+    border-radius: 7px;
     border-width: 1px;
     border-color: DesignTokens.border-hairline;
-    height: 48px;
+    height: 54px;
 
     VerticalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        padding-top: 6px;
-        padding-bottom: 6px;
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 7px;
+        padding-bottom: 7px;
         spacing: 4px;
         alignment: space-between;
 
         Text {
             text: root.label;
-            font-size: 9px;
+            font-size: 11px;
+            font-family: DesignTokens.font-sans;
             font-weight: 700;
-            letter-spacing: 0.5px;
+            letter-spacing: 0.4px;
             color: DesignTokens.text-muted;
         }
 
         @children
+    }
+}
+
+component InspectorBarButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon_name: "";
+    in property <color> text_color: DesignTokens.text-primary;
+    in property <bool> is-danger: false;
+    callback clicked();
+
+    height: 28px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: focus.has-focus ? DesignTokens.border-focus :
+                  root.is-danger ? DesignTokens.status-red.with-alpha(0.35) : DesignTokens.border-control;
+    background: touch.pressed ? DesignTokens.surface-inset :
+                touch.has-hover ? (root.is-danger ? DesignTokens.status-red.with-alpha(0.16) : DesignTokens.surface-hover) :
+                DesignTokens.surface-card;
+
+    focus := FocusScope {
+        accessible-role: button;
+        accessible-label: root.label;
+        accessible-action-default => { root.clicked(); }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 5px;
+        alignment: center;
+
+        if root.icon_name != "" : VerticalLayout {
+            alignment: center;
+            VectorIcon {
+                name: root.icon_name;
+                icon_color: root.text_color;
+                icon_size: 12px;
+                stroke_width: 2.0;
+            }
+        }
+
+        Text {
+            text: root.label;
+            font-size: 12px;
+            font-family: DesignTokens.font-sans;
+            font-weight: 600;
+            color: root.text_color;
+            vertical-alignment: center;
+        }
     }
 }
 
@@ -65,11 +126,11 @@ export component Inspector inherits Rectangle {
     callback inspector_cancel_clicked(string);
 
     background: DesignTokens.surface-sidebar;
-    height: root.is_expanded ? 260px : 36px;
+    height: root.is_expanded ? 276px : 38px;
     clip: true;
 
     animate height {
-        duration: 150ms;
+        duration: DesignTokens.anim_normal;
         easing: ease-out;
     }
 
@@ -83,12 +144,14 @@ export component Inspector inherits Rectangle {
     VerticalLayout {
         spacing: 0px;
 
-        // 1. Header Strip (36px)
+        // 1. Header Strip (38px)
         Rectangle {
-            height: 36px;
-            background: header_touch.has-hover ? DesignTokens.surface-hover : #00000000;
+            height: 38px;
+            background: header_touch.has-hover ? DesignTokens.surface-hover : transparent;
 
             header_touch := TouchArea {
+                accessible-role: button;
+                accessible-label: root.is_expanded ? "Collapse inspector drawer" : "Expand inspector drawer";
                 clicked => {
                     root.is_expanded = !root.is_expanded;
                     root.toggle_expand_clicked();
@@ -100,27 +163,26 @@ export component Inspector inherits Rectangle {
                 padding-right: 16px;
                 alignment: space-between;
 
-                // Left: File icon + filename + size badge
+                // Left: Icon + filename + size badge
                 HorizontalLayout {
                     spacing: 8px;
-                    alignment: center;
+                    alignment: start;
 
                     VerticalLayout {
                         alignment: center;
-                        Text {
-                            text: "≡";
-                            font-size: 13px;
-                            font-weight: 700;
-                            color: DesignTokens.text-secondary;
-                            vertical-alignment: center;
+                        VectorIcon {
+                            name: "list";
+                            icon_color: DesignTokens.text-secondary;
+                            icon_size: 14px;
                         }
                     }
 
                     VerticalLayout {
                         alignment: center;
                         Text {
-                            text: root.details.has_selection ? root.details.filename : "Inspector Drawer";
+                            text: root.details.has_selection ? root.details.filename : "Transfer Inspector";
                             font-size: 13px;
+                            font-family: DesignTokens.font-sans;
                             font-weight: 700;
                             color: root.details.has_selection ? DesignTokens.text-primary : DesignTokens.text-secondary;
                             vertical-alignment: center;
@@ -130,21 +192,21 @@ export component Inspector inherits Rectangle {
                     if root.details.has_selection : VerticalLayout {
                         alignment: center;
                         Rectangle {
-                            height: 18px;
-                            border-radius: 4px;
-                            background: DesignTokens.surface-inset;
+                            height: 20px;
+                            border-radius: 5px;
+                            background: DesignTokens.surface-card;
                             border-width: 1px;
                             border-color: DesignTokens.border-hairline;
 
                             HorizontalLayout {
-                                padding-left: 6px;
-                                padding-right: 6px;
+                                padding-left: 7px;
+                                padding-right: 7px;
                                 alignment: center;
 
                                 Text {
                                     text: root.details.total_size_formatted;
-                                    font-size: 10px;
-                                    font-family: "monospace";
+                                    font-size: 11px;
+                                    font-family: DesignTokens.font-mono;
                                     font-weight: 600;
                                     color: DesignTokens.text-secondary;
                                     vertical-alignment: center;
@@ -157,13 +219,13 @@ export component Inspector inherits Rectangle {
                 // Right: Connection count pill + Chevron toggle
                 HorizontalLayout {
                     spacing: 8px;
-                    alignment: center;
+                    alignment: end;
 
                     if root.details.has_selection : VerticalLayout {
                         alignment: center;
                         Rectangle {
                             height: 22px;
-                            border-radius: 4px;
+                            border-radius: 5px;
                             background: DesignTokens.surface-card;
                             border-width: 1px;
                             border-color: DesignTokens.border-hairline;
@@ -174,9 +236,9 @@ export component Inspector inherits Rectangle {
                                 alignment: center;
 
                                 Text {
-                                    text: root.details.connection_count + " conns";
-                                    font-size: 10px;
-                                    font-family: "monospace";
+                                    text: root.details.connection_count + " connections";
+                                    font-size: 11px;
+                                    font-family: DesignTokens.font-mono;
                                     font-weight: 600;
                                     color: DesignTokens.primary-blue;
                                     vertical-alignment: center;
@@ -188,20 +250,19 @@ export component Inspector inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         Rectangle {
-                            width: 22px;
-                            height: 22px;
-                            border-radius: 4px;
+                            width: 24px;
+                            height: 24px;
+                            border-radius: 5px;
                             background: DesignTokens.surface-card;
                             border-width: 1px;
                             border-color: DesignTokens.border-hairline;
 
-                            Text {
-                                text: root.is_expanded ? "▾" : "▴";
-                                font-size: 11px;
-                                font-weight: 700;
-                                color: DesignTokens.text-secondary;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                            VectorIcon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                name: root.is_expanded ? "chevron-down" : "chevron-up";
+                                icon_color: DesignTokens.text-secondary;
+                                icon_size: 12px;
                             }
                         }
                     }
@@ -209,25 +270,40 @@ export component Inspector inherits Rectangle {
             }
         }
 
-        // 2. Expanded Content Body (224px)
+        // 2. Expanded Content Body (238px)
         if root.is_expanded : Rectangle {
-            height: 224px;
+            height: 238px;
             background: DesignTokens.surface-void;
 
             if !root.details.has_selection : VerticalLayout {
                 alignment: center;
-                spacing: 8px;
+                spacing: 10px;
 
-                Text {
-                    text: "📊";
-                    font-size: 24px;
-                    horizontal-alignment: center;
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        border-radius: 10px;
+                        background: DesignTokens.surface-card;
+                        border-width: 1px;
+                        border-color: DesignTokens.border-hairline;
+
+                        VectorIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            name: "sliders";
+                            icon_color: DesignTokens.text-secondary;
+                            icon_size: 18px;
+                        }
+                    }
                 }
 
                 Text {
-                    text: "Select a download to inspect transfer telemetry and segment chunk maps";
+                    text: "Select a download to inspect live transfer telemetry and segment chunks";
                     font-size: 12px;
-                    color: DesignTokens.text-muted;
+                    font-family: DesignTokens.font-sans;
+                    color: DesignTokens.text-secondary;
                     horizontal-alignment: center;
                 }
             }
@@ -235,7 +311,7 @@ export component Inspector inherits Rectangle {
             if root.details.has_selection : VerticalLayout {
                 padding-left: 16px;
                 padding-right: 16px;
-                padding-top: 8px;
+                padding-top: 10px;
                 padding-bottom: 12px;
                 spacing: 10px;
 
@@ -259,19 +335,19 @@ export component Inspector inherits Rectangle {
                             text: root.details.speed_formatted;
                             font-size: 14px;
                             font-weight: 700;
-                            font-family: "monospace";
+                            font-family: DesignTokens.font-mono;
                             color: DesignTokens.primary-blue;
                             vertical-alignment: center;
                         }
                     }
 
                     InspectorTile {
-                        label: "TIME REMAINING (ETA)";
+                        label: "TIME REMAINING";
                         Text {
                             text: root.details.eta_formatted;
                             font-size: 14px;
                             font-weight: 700;
-                            font-family: "monospace";
+                            font-family: DesignTokens.font-mono;
                             color: DesignTokens.text-primary;
                             vertical-alignment: center;
                         }
@@ -281,9 +357,9 @@ export component Inspector inherits Rectangle {
                         label: "DOWNLOADED / TOTAL";
                         Text {
                             text: root.details.downloaded_formatted + " / " + root.details.total_size_formatted;
-                            font-size: 11px;
+                            font-size: 12px;
                             font-weight: 600;
-                            font-family: "monospace";
+                            font-family: DesignTokens.font-mono;
                             color: DesignTokens.text-secondary;
                             vertical-alignment: center;
                         }
@@ -293,29 +369,101 @@ export component Inspector inherits Rectangle {
                         label: "PROGRESS (" + root.details.progress_percent_formatted + ")";
                         SmoothProgressBar {
                             progress: root.details.progress;
+                            is-paused: root.details.status == TaskDisplayStatus.Paused;
+                            is-failed: root.details.status == TaskDisplayStatus.Failed;
                             fill-color: root.details.status == TaskDisplayStatus.Completed ? DesignTokens.status-green :
                                         root.details.status == TaskDisplayStatus.Paused ? DesignTokens.status-yellow :
                                         root.details.status == TaskDisplayStatus.Failed ? DesignTokens.status-red :
-                                        DesignTokens.primary-blue;
+                                        DesignTokens.accent-fill;
                         }
                     }
                 }
 
                 // Middle: Visualization Split (Chunk Map + Speed Sparkline)
                 HorizontalLayout {
-                    spacing: 12px;
+                    spacing: 14px;
 
-                    // Left: Segment Chunk Map
+                    // Left: Segment Chunk Map + Non-Color Legend
                     VerticalLayout {
                         horizontal-stretch: 1.0;
-                        spacing: 4px;
+                        spacing: 5px;
 
-                        Text {
-                            text: "SEGMENT CHUNK MAP (PHYSICAL BYTE ALLOCATION)";
-                            font-size: 9px;
-                            font-weight: 700;
-                            letter-spacing: 0.5px;
-                            color: DesignTokens.text-muted;
+                        HorizontalLayout {
+                            alignment: space-between;
+
+                            Text {
+                                text: "SEGMENT CHUNK MAP (PHYSICAL ALLOCATION)";
+                                font-size: 11px;
+                                font-weight: 700;
+                                letter-spacing: 0.4px;
+                                color: DesignTokens.text-muted;
+                            }
+
+                            // Non-color legend (WCAG 1.4.1 Use of Color)
+                            HorizontalLayout {
+                                spacing: 10px;
+
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 10px;
+                                            height: 10px;
+                                            border-radius: 2px;
+                                            background: DesignTokens.accent-fill;
+                                        }
+                                    }
+                                    Text {
+                                        text: "Active";
+                                        font-size: 11px;
+                                        color: DesignTokens.text-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 10px;
+                                            height: 10px;
+                                            border-radius: 2px;
+                                            background: DesignTokens.status-green;
+                                            Rectangle {
+                                                y: 0px;
+                                                height: 2px;
+                                                background: DesignTokens.text-on-accent.with-alpha(0.6);
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: "Verified";
+                                        font-size: 11px;
+                                        color: DesignTokens.text-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 2px;
+                                            height: 10px;
+                                            background: DesignTokens.text-primary;
+                                        }
+                                    }
+                                    Text {
+                                        text: "Workers";
+                                        font-size: 11px;
+                                        color: DesignTokens.text-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
                         }
 
                         ChunkMap {
@@ -327,13 +475,13 @@ export component Inspector inherits Rectangle {
                     // Right: 60-Second Speed Sparkline
                     VerticalLayout {
                         width: 320px;
-                        spacing: 4px;
+                        spacing: 5px;
 
                         Text {
-                            text: "TRANSFER SPEED (LAST 60 SECONDS)";
-                            font-size: 9px;
+                            text: "TRANSFER SPEED (LAST 60S)";
+                            font-size: 11px;
                             font-weight: 700;
-                            letter-spacing: 0.5px;
+                            letter-spacing: 0.4px;
                             color: DesignTokens.text-muted;
                         }
 
@@ -344,131 +492,98 @@ export component Inspector inherits Rectangle {
                     }
                 }
 
-                // Bottom: Source & Destination Routing Card
+                // Bottom: Destination Path + Reveal + Copy URL + Contextual Actions
                 Rectangle {
-                    height: 38px;
+                    height: 42px;
                     background: DesignTokens.surface-card;
-                    border-radius: 6px;
+                    border-radius: 7px;
                     border-width: 1px;
                     border-color: DesignTokens.border-hairline;
 
                     HorizontalLayout {
-                        padding-left: 10px;
+                        padding-left: 12px;
                         padding-right: 10px;
-                        spacing: 12px;
+                        spacing: 10px;
                         alignment: space-between;
 
-                        // Target Path & Open Folder
+                        // Target Path
                         HorizontalLayout {
                             horizontal-stretch: 1.0;
                             spacing: 8px;
 
                             VerticalLayout {
                                 alignment: center;
-                                Text {
-                                    text: "📁 " + root.details.destination_path;
-                                    font-size: 11px;
-                                    color: DesignTokens.text-secondary;
-                                    overflow: elide;
-                                    vertical-alignment: center;
+                                VectorIcon {
+                                    name: "folder";
+                                    icon_color: DesignTokens.text-secondary;
+                                    icon_size: 14px;
                                 }
                             }
 
-                            VerticalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    height: 26px;
-                                    border-radius: 6px;
-                                    background: folder_touch.pressed ? DesignTokens.surface-hover.darker(0.1) :
-                                                folder_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
-                                    border-width: 1px;
-                                    border-color: DesignTokens.border-hairline;
-
-                                    folder_touch := TouchArea {
-                                        clicked => {
-                                            root.open_folder_clicked(root.details.destination_path);
-                                        }
-                                    }
-
-                                    HorizontalLayout {
-                                        padding-left: 10px;
-                                        padding-right: 10px;
-                                        alignment: center;
-
-                                        Text {
-                                            text: "Reveal";
-                                            font-size: 11px;
-                                            font-weight: 600;
-                                            color: DesignTokens.text-primary;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-                                }
+                            Text {
+                                horizontal-stretch: 1.0;
+                                text: root.details.destination_path;
+                                font-size: 12px;
+                                font-family: DesignTokens.font-mono;
+                                color: DesignTokens.text-secondary;
+                                overflow: elide;
+                                vertical-alignment: center;
                             }
                         }
 
-                        // Fast Task Controls: Pause/Resume & Cancel
+                        // Contextual Controls
                         HorizontalLayout {
-                            spacing: 8px;
+                            spacing: 6px;
+                            alignment: end;
 
                             VerticalLayout {
                                 alignment: center;
-                                Rectangle {
-                                    height: 26px;
-                                    border-radius: 4px;
-                                    background: pause_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-input;
-                                    border-width: 1px;
-                                    border-color: DesignTokens.border-hairline;
-
-                                    pause_touch := TouchArea {
-                                        clicked => {
-                                            root.inspector_pause_resume_clicked(root.details.task_id);
-                                        }
-                                    }
-
-                                    HorizontalLayout {
-                                        padding-left: 8px;
-                                        padding-right: 8px;
-                                        alignment: center;
-
-                                        Text {
-                                            text: root.details.status == TaskDisplayStatus.Downloading ? "❚❚ Pause" : "▶ Resume";
-                                            font-size: 11px;
-                                            font-weight: 600;
-                                            color: root.details.status == TaskDisplayStatus.Downloading ? DesignTokens.status-yellow : DesignTokens.primary-blue;
-                                            vertical-alignment: center;
-                                        }
+                                InspectorBarButton {
+                                    label: "Copy URL";
+                                    icon_name: "copy";
+                                    text_color: DesignTokens.text-primary;
+                                    clicked => {
+                                        root.copy_url_clicked(root.details.source_url);
                                     }
                                 }
                             }
 
                             VerticalLayout {
                                 alignment: center;
-                                Rectangle {
-                                    height: 26px;
-                                    border-radius: 4px;
-                                    background: cancel_touch.has-hover ? DesignTokens.status-red.with-alpha(0.2) : DesignTokens.surface-input;
-                                    border-width: 1px;
-                                    border-color: DesignTokens.border-hairline;
-
-                                    cancel_touch := TouchArea {
-                                        clicked => {
-                                            root.inspector_cancel_clicked(root.details.task_id);
-                                        }
+                                InspectorBarButton {
+                                    label: "Reveal";
+                                    icon_name: "folder";
+                                    text_color: DesignTokens.text-primary;
+                                    clicked => {
+                                        root.open_folder_clicked(root.details.destination_path);
                                     }
+                                }
+                            }
 
-                                    HorizontalLayout {
-                                        padding-left: 8px;
-                                        padding-right: 8px;
-                                        alignment: center;
+                            if root.details.status != TaskDisplayStatus.Completed : VerticalLayout {
+                                alignment: center;
+                                InspectorBarButton {
+                                    label: root.details.status == TaskDisplayStatus.Downloading ? "Pause" :
+                                           root.details.status == TaskDisplayStatus.Failed ? "Retry" : "Resume";
+                                    icon_name: root.details.status == TaskDisplayStatus.Downloading ? "pause" :
+                                               root.details.status == TaskDisplayStatus.Failed ? "retry" : "play";
+                                    text_color: root.details.status == TaskDisplayStatus.Downloading ? DesignTokens.status-yellow :
+                                                DesignTokens.primary-blue;
+                                    clicked => {
+                                        root.inspector_pause_resume_clicked(root.details.task_id);
+                                    }
+                                }
+                            }
 
-                                        Text {
-                                            text: "✕ Cancel";
-                                            font-size: 11px;
-                                            font-weight: 600;
-                                            color: DesignTokens.status-red;
-                                            vertical-alignment: center;
-                                        }
+                            VerticalLayout {
+                                alignment: center;
+                                InspectorBarButton {
+                                    label: (root.details.status == TaskDisplayStatus.Completed || root.details.status == TaskDisplayStatus.Failed) ? "Remove" : "Cancel";
+                                    icon_name: (root.details.status == TaskDisplayStatus.Completed || root.details.status == TaskDisplayStatus.Failed) ? "trash" : "close";
+                                    text_color: DesignTokens.status-red;
+                                    is-danger: true;
+                                    clicked => {
+                                        root.inspector_cancel_clicked(root.details.task_id);
                                     }
                                 }
                             }

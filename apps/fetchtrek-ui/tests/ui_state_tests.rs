@@ -6,11 +6,11 @@ use fetchtrek_types::TaskState;
 use fetchtrek_ui::clipboard::{
     inspect_clipboard_for_url, read_clipboard_text, write_clipboard_text,
 };
-use fetchtrek_ui::config::resolve_destination_file_path;
+use fetchtrek_ui::config::{parse_urls_from_text, resolve_destination_file_path, UserSettingsData};
 use fetchtrek_ui::ipc_bridge::{detect_missing_active_tasks, should_refresh_on_response};
-use fetchtrek_ui::store::{format_eta, TaskModelRecord, TaskStore};
-use fetchtrek_ui::{MainWindow, TaskDisplayStatus, TaskRowData};
-use slint::{Model, VecModel};
+use fetchtrek_ui::store::{format_eta, infer_protocol, TaskModelRecord, TaskStore};
+use fetchtrek_ui::{DesignTokens, MainWindow, TaskDisplayStatus, TaskRowData};
+use slint::{ComponentHandle, Model, VecModel};
 
 fn make_test_summaries() -> Vec<TaskSummary> {
     vec![
@@ -25,6 +25,7 @@ fn make_test_summaries() -> Vec<TaskSummary> {
             speed_bps: 18_400_000,
             status: TaskState::Transferring,
             progress_percent: 65.2,
+            protocol: "http".to_string(),
         },
         TaskSummary {
             id: 2,
@@ -37,6 +38,7 @@ fn make_test_summaries() -> Vec<TaskSummary> {
             speed_bps: 0,
             status: TaskState::Paused,
             progress_percent: 28.0,
+            protocol: "http".to_string(),
         },
         TaskSummary {
             id: 3,
@@ -49,6 +51,7 @@ fn make_test_summaries() -> Vec<TaskSummary> {
             speed_bps: 0,
             status: TaskState::Completed,
             progress_percent: 100.0,
+            protocol: "http".to_string(),
         },
         TaskSummary {
             id: 4,
@@ -61,6 +64,7 @@ fn make_test_summaries() -> Vec<TaskSummary> {
             speed_bps: 0,
             status: TaskState::FatalError,
             progress_percent: 0.0,
+            protocol: "http".to_string(),
         },
     ]
 }
@@ -465,4 +469,114 @@ fn test_remove_task_and_post_cancel_sync_drops_stale_telemetry_and_failed_tasks(
     assert_eq!(window.get_count_all(), 0);
     assert_eq!(window.get_count_failed(), 0);
     assert!(!window.get_inspector_details().has_selection);
+}
+
+#[test]
+fn test_focus_task_separates_inspect_from_batch_selection_and_arrow_keys() {
+    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
+        Ok(Ok(w)) => w,
+        Ok(Err(_)) | Err(_) => return,
+    };
+    let model = Rc::new(VecModel::<TaskRowData>::default());
+    let mut store = TaskStore::new(model.clone());
+    store.set_initial_tasks(make_test_summaries(), &window);
+
+    // Focus task 2 without ticking checkbox
+    store.focus_task(2, &window);
+    assert_eq!(store.selected_task_id, Some(2));
+    assert_eq!(window.get_selected_count(), 0);
+    assert_eq!(window.get_focused_task_id().as_str(), "2");
+
+    // Keyboard arrow move advances focus cleanly
+    store.move_focus(1, &window);
+    assert_eq!(store.selected_task_id, Some(3));
+    assert_eq!(window.get_selected_count(), 0);
+
+    // Toggling checkbox adds to batch selection independently
+    store.toggle_selection(3, &window);
+    assert_eq!(window.get_selected_count(), 1);
+
+    // Clear filters resets category & search query
+    store.set_filter("Failed", &window);
+    store.set_search_query("broken", &window);
+    assert_eq!(window.get_search_query().as_str(), "broken");
+    assert_eq!(model.row_count(), 1);
+    store.clear_filters(&window);
+    assert_eq!(model.row_count(), 4);
+    assert_eq!(window.get_active_category().as_str(), "All Tasks");
+    assert_eq!(window.get_search_query().as_str(), "");
+}
+
+#[test]
+fn test_protocol_filtering_and_theme_tokens() {
+    assert_eq!(infer_protocol("magnet:?xt=urn:btih:1234"), "bittorrent");
+    assert_eq!(infer_protocol("https://cdn.site/live/master.m3u8"), "hls");
+    assert_eq!(infer_protocol("https://cdn.site/dash/manifest.mpd"), "dash");
+    assert_eq!(infer_protocol("https://cdn.site/file.iso"), "http");
+
+    assert_eq!(
+        parse_urls_from_text("# comment\n  https://a.com/1.zip  \n\nhttps://b.com/2.zip\n"),
+        vec![
+            "https://a.com/1.zip".to_string(),
+            "https://b.com/2.zip".to_string()
+        ]
+    );
+
+    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
+        Ok(Ok(w)) => w,
+        Ok(Err(_)) | Err(_) => return,
+    };
+    let model = Rc::new(VecModel::<TaskRowData>::default());
+    let mut store = TaskStore::new(model.clone());
+
+    let mut summaries = make_test_summaries();
+    summaries[1].protocol = "hls".to_string();
+    summaries[2].protocol = "bittorrent".to_string();
+    store.set_initial_tasks(summaries, &window);
+
+    store.set_filter("Direct HTTP/S", &window);
+    assert_eq!(model.row_count(), 2);
+
+    store.set_filter("Media Streams", &window);
+    assert_eq!(model.row_count(), 1);
+    assert_eq!(model.row_data(0).unwrap().id.as_str(), "2");
+
+    store.set_filter("BitTorrent", &window);
+    assert_eq!(model.row_count(), 1);
+    assert_eq!(model.row_data(0).unwrap().id.as_str(), "3");
+
+    // Verify reactive theme switching & reduce-motion tokens
+    let tokens = window.global::<DesignTokens>();
+    tokens.set_theme_mode(2);
+    assert!(tokens.get_is_light());
+    tokens.set_theme_mode(3);
+    assert!(tokens.get_is_amoled());
+    tokens.set_reduce_motion(true);
+    assert!(tokens.get_reduce_motion());
+}
+
+#[test]
+fn test_user_settings_deserializes_legacy_without_reduce_motion() {
+    let legacy_json = r#"{
+        "theme_mode": 1,
+        "start_on_boot": false,
+        "minimize_to_tray": true,
+        "show_notifications": true,
+        "default_download_path": "C:\\Downloads",
+        "sparse_preallocation": true,
+        "cursor_rewind_kb": 64,
+        "global_speed_limit_mb": 0,
+        "max_active_tasks": 5,
+        "default_connections": 4
+    }"#;
+
+    let parsed: UserSettingsData =
+        serde_json::from_str(legacy_json).expect("legacy settings json must parse cleanly");
+    assert_eq!(parsed.theme_mode, 1);
+    assert!(!parsed.reduce_motion);
+    assert!(!should_refresh_on_response(
+        &IpcResponse::SpeedLimitUpdated {
+            bytes_per_sec: 1_048_576
+        }
+    ));
 }

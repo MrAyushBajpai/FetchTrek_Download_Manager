@@ -3,25 +3,45 @@ import { DesignTokens } from "tokens.slint";
 export component SmoothProgressBar inherits Rectangle {
     in property <float> progress: 0.0;
     in property <color> fill-color: DesignTokens.primary-blue;
+    in property <bool> is-paused: false;
+    in property <bool> is-failed: false;
 
-    height: 8px;
+    height: 6px;
+    border-radius: 3px;
     background: DesignTokens.surface-inset;
-    border-radius: 4px;
     border-width: 1px;
-    border-color: DesignTokens.border-hairline;
+    border-color: DesignTokens.border-control.with-alpha(0.45);
     clip: true;
+
+    accessible-role: progress-indicator;
+    accessible-value: root.progress * 100.0;
+    accessible-value-minimum: 0.0;
+    accessible-value-maximum: 100.0;
 
     Rectangle {
         x: 0px;
-        y: 0px;
-        width: parent.width * Math.min(1.0, Math.max(0.0, root.progress));
+        width: parent.width * Math.max(0.0, Math.min(1.0, root.progress));
         height: parent.height;
+        border-radius: 3px;
         background: root.fill-color;
-        border-radius: 4px;
 
         animate width {
-            duration: 250ms;
+            duration: DesignTokens.anim_fast;
             easing: ease-out;
+        }
+
+        // Subtle high-contrast pattern notch for paused/failed states so meaning never relies on color alone
+        if root.is-paused && self.width > 10px : Rectangle {
+            x: parent.width - 4px;
+            width: 2px;
+            height: parent.height;
+            background: DesignTokens.text-primary.with-alpha(0.65);
+        }
+        if root.is-failed && self.width > 10px : Rectangle {
+            x: parent.width - 4px;
+            width: 3px;
+            height: parent.height;
+            background: DesignTokens.text-primary;
         }
     }
 }

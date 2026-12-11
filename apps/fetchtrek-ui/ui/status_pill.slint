@@ -1,4 +1,5 @@
 import { DesignTokens } from "tokens.slint";
+import { VectorIcon } from "icons.slint";
 
 export enum TaskDisplayStatus {
     Downloading,
@@ -11,41 +12,52 @@ export enum TaskDisplayStatus {
 export component StatusPill inherits Rectangle {
     in property <TaskDisplayStatus> status: TaskDisplayStatus.Downloading;
 
-    height: 22px;
-    border-radius: 4px;
+    private property <color> fg_color: root.status == TaskDisplayStatus.Downloading ? DesignTokens.primary-blue :
+                                       root.status == TaskDisplayStatus.Queued ? DesignTokens.status-amber :
+                                       root.status == TaskDisplayStatus.Paused ? DesignTokens.status-yellow :
+                                       root.status == TaskDisplayStatus.Completed ? DesignTokens.status-green :
+                                       DesignTokens.status-red;
+
+    private property <string> label_text: root.status == TaskDisplayStatus.Downloading ? "Downloading" :
+                                          root.status == TaskDisplayStatus.Queued ? "Queued" :
+                                          root.status == TaskDisplayStatus.Paused ? "Paused" :
+                                          root.status == TaskDisplayStatus.Completed ? "Completed" : "Failed";
+
+    private property <string> status_icon: root.status == TaskDisplayStatus.Downloading ? "download" :
+                                           root.status == TaskDisplayStatus.Queued ? "clock" :
+                                           root.status == TaskDisplayStatus.Paused ? "pause" :
+                                           root.status == TaskDisplayStatus.Completed ? "check" : "alert";
+
+    height: 24px;
+    border-radius: 6px;
     border-width: 1px;
+    background: root.fg_color.with-alpha(DesignTokens.is_light ? 0.10 : 0.14);
+    border-color: root.fg_color.with-alpha(DesignTokens.is_light ? 0.35 : 0.32);
 
-    background: root.status == TaskDisplayStatus.Downloading ? DesignTokens.primary-blue.with-alpha(0.12) :
-                root.status == TaskDisplayStatus.Queued ? DesignTokens.status-amber.with-alpha(0.12) :
-                root.status == TaskDisplayStatus.Paused ? DesignTokens.status-yellow.with-alpha(0.12) :
-                root.status == TaskDisplayStatus.Completed ? DesignTokens.status-green.with-alpha(0.12) :
-                DesignTokens.status-red.with-alpha(0.12);
-
-    border-color: root.status == TaskDisplayStatus.Downloading ? DesignTokens.primary-blue.with-alpha(0.28) :
-                  root.status == TaskDisplayStatus.Queued ? DesignTokens.status-amber.with-alpha(0.28) :
-                  root.status == TaskDisplayStatus.Paused ? DesignTokens.status-yellow.with-alpha(0.28) :
-                  root.status == TaskDisplayStatus.Completed ? DesignTokens.status-green.with-alpha(0.28) :
-                  DesignTokens.status-red.with-alpha(0.28);
+    accessible-role: text;
+    accessible-label: "Status: " + root.label_text;
 
     HorizontalLayout {
         padding-left: 8px;
-        padding-right: 8px;
-        padding-top: 3px;
-        padding-bottom: 3px;
+        padding-right: 9px;
+        spacing: 5px;
         alignment: center;
 
+        VerticalLayout {
+            alignment: center;
+            VectorIcon {
+                name: root.status_icon;
+                icon_color: root.fg_color;
+                icon_size: 11px;
+                stroke_width: 2.2;
+            }
+        }
+
         Text {
-            text: root.status == TaskDisplayStatus.Downloading ? "DOWNLOADING" :
-                  root.status == TaskDisplayStatus.Queued ? "QUEUED" :
-                  root.status == TaskDisplayStatus.Paused ? "PAUSED" :
-                  root.status == TaskDisplayStatus.Completed ? "COMPLETED" : "FAILED";
-            font-size: 10px;
-            font-weight: 700;
-            color: root.status == TaskDisplayStatus.Downloading ? DesignTokens.primary-blue :
-                   root.status == TaskDisplayStatus.Queued ? DesignTokens.status-amber :
-                   root.status == TaskDisplayStatus.Paused ? DesignTokens.status-yellow :
-                   root.status == TaskDisplayStatus.Completed ? DesignTokens.status-green :
-                   DesignTokens.status-red;
+            text: root.label_text;
+            font-size: 11px;
+            font-weight: 600;
+            color: root.fg_color;
             horizontal-alignment: center;
             vertical-alignment: center;
         }

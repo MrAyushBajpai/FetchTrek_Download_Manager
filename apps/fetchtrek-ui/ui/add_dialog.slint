@@ -1,7 +1,12 @@
+import { TextEdit } from "std-widgets.slint";
 import { DesignTokens } from "tokens.slint";
+import { VectorIcon } from "icons.slint";
 
 export struct AddTaskFormData {
     url: string,
+    torrent_source: string,
+    batch_urls: string,
+    import_file_path: string,
     destination_path: string,
     filename: string,
     connections: int,
@@ -9,24 +14,47 @@ export struct AddTaskFormData {
     user_agent: string,
     cookies: string,
     store_in_vault: bool,
+    active_tab: int, // 0: URL, 1: Torrent / Magnet, 2: Batch Links, 3: Import File
 }
 
 component DialogButton inherits Rectangle {
     in property <string> text;
-    in property <string> icon: "";
+    in property <string> icon_name: "";
     in property <bool> is-primary: false;
     callback clicked();
 
     height: 36px;
-    border-radius: 6px;
+    border-radius: 7px;
     border-width: root.is-primary ? 0px : 1px;
-    border-color: DesignTokens.border-hairline;
-    background: touch.pressed ? (root.is-primary ? DesignTokens.primary-blue.darker(0.2) : DesignTokens.surface-hover.darker(0.1)) :
-                touch.has-hover ? (root.is-primary ? DesignTokens.primary-blue-hover : DesignTokens.surface-hover) :
-                (root.is-primary ? DesignTokens.primary-blue : DesignTokens.surface-card);
+    border-color: focus.has-focus ? DesignTokens.border-focus : DesignTokens.border-control;
+    background: touch.pressed ? (root.is-primary ? DesignTokens.accent-fill-hover : DesignTokens.surface-inset) :
+                touch.has-hover ? (root.is-primary ? DesignTokens.accent-fill-hover : DesignTokens.surface-hover) :
+                (root.is-primary ? DesignTokens.accent-fill : DesignTokens.surface-card);
 
-    touch := TouchArea {
-        clicked => { root.clicked(); }
+    if focus.has-focus : Rectangle {
+        x: -2px;
+        y: -2px;
+        width: parent.width + 4px;
+        height: parent.height + 4px;
+        border-radius: 9px;
+        border-width: 2px;
+        border-color: DesignTokens.border-focus;
+    }
+
+    focus := FocusScope {
+        accessible-role: button;
+        accessible-label: root.text;
+        accessible-action-default => { root.clicked(); }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+        }
     }
 
     HorizontalLayout {
@@ -35,18 +63,22 @@ component DialogButton inherits Rectangle {
         spacing: 6px;
         alignment: center;
 
-        if root.icon != "" : Text {
-            text: root.icon;
-            font-size: 13px;
-            color: root.is-primary ? #ffffff : DesignTokens.text-primary;
-            vertical-alignment: center;
+        if root.icon_name != "" : VerticalLayout {
+            alignment: center;
+            VectorIcon {
+                name: root.icon_name;
+                icon_color: root.is-primary ? DesignTokens.text-on-accent : DesignTokens.text-primary;
+                icon_size: 13px;
+                stroke_width: 2.0;
+            }
         }
 
         Text {
             text: root.text;
             font-size: 13px;
-            font-weight: root.is-primary ? 700 : 600;
-            color: root.is-primary ? #ffffff : DesignTokens.text-primary;
+            font-family: DesignTokens.font-sans;
+            font-weight: 600;
+            color: root.is-primary ? DesignTokens.text-on-accent : DesignTokens.text-primary;
             vertical-alignment: center;
         }
     }
@@ -54,23 +86,34 @@ component DialogButton inherits Rectangle {
 
 component TabButton inherits Rectangle {
     in property <string> label;
-    in property <string> icon: "";
+    in property <string> icon_name: "";
     in property <bool> is-active: false;
-    in property <bool> is-disabled: false;
-    in property <string> badge: "";
     callback clicked();
 
+    horizontal-stretch: 1.0;
     height: 34px;
     border-radius: 6px;
     background: root.is-active ? DesignTokens.surface-card :
-                (root.is-disabled ? transparent :
-                 (touch.has-hover ? DesignTokens.surface-hover : transparent));
-    border-width: root.is-active ? 1px : 0px;
-    border-color: root.is-active ? DesignTokens.border-hairline : transparent;
+                touch.has-hover ? DesignTokens.surface-hover : transparent;
+    border-width: focus.has-focus ? 2px : (root.is-active ? 1px : 0px);
+    border-color: focus.has-focus ? DesignTokens.border-focus :
+                  (root.is-active ? DesignTokens.border-hairline : transparent);
 
-    touch := TouchArea {
-        enabled: !root.is-disabled;
-        clicked => { root.clicked(); }
+    focus := FocusScope {
+        accessible-role: tab;
+        accessible-label: root.label;
+        accessible-checked: root.is-active;
+        accessible-action-default => { root.clicked(); }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+        }
     }
 
     HorizontalLayout {
@@ -79,40 +122,22 @@ component TabButton inherits Rectangle {
         spacing: 6px;
         alignment: center;
 
-        if root.icon != "" : Text {
-            text: root.icon;
-            font-size: 12px;
-            color: root.is-disabled ? DesignTokens.text-muted :
-                   (root.is-active ? DesignTokens.text-primary : DesignTokens.text-secondary);
-            vertical-alignment: center;
+        if root.icon_name != "" : VerticalLayout {
+            alignment: center;
+            VectorIcon {
+                name: root.icon_name;
+                icon_color: root.is-active ? DesignTokens.primary-blue : DesignTokens.text-secondary;
+                icon_size: 13px;
+            }
         }
 
         Text {
             text: root.label;
             font-size: 12px;
+            font-family: DesignTokens.font-sans;
             font-weight: root.is-active ? 700 : 500;
-            color: root.is-disabled ? DesignTokens.text-muted :
-                   (root.is-active ? DesignTokens.text-primary : DesignTokens.text-secondary);
+            color: root.is-active ? DesignTokens.text-primary : DesignTokens.text-secondary;
             vertical-alignment: center;
-        }
-
-        if root.badge != "" : Rectangle {
-            height: 16px;
-            border-radius: 4px;
-            background: DesignTokens.surface-inset;
-            border-width: 1px;
-            border-color: DesignTokens.border-hairline;
-            HorizontalLayout {
-                padding-left: 4px;
-                padding-right: 4px;
-                Text {
-                    text: root.badge;
-                    font-size: 9px;
-                    font-weight: 700;
-                    color: DesignTokens.status-amber;
-                    vertical-alignment: center;
-                }
-            }
         }
     }
 }
@@ -120,6 +145,9 @@ component TabButton inherits Rectangle {
 export component AddDownloadModal inherits Rectangle {
     in-out property <AddTaskFormData> form_data: {
         url: "",
+        torrent_source: "",
+        batch_urls: "",
+        import_file_path: "",
         destination_path: "C:\\Downloads",
         filename: "",
         connections: 4,
@@ -127,44 +155,62 @@ export component AddDownloadModal inherits Rectangle {
         user_agent: "",
         cookies: "",
         store_in_vault: true,
+        active_tab: 0,
     };
 
-    in-out property <int> active_tab: 0; // 0: URL, 1: Torrent, 2: Batch, 3: Import
+    in property <int> imported_url_count: 0;
     in-out property <bool> is_advanced_open: false;
 
     callback submit(AddTaskFormData);
     callback cancel();
     callback paste_clipboard();
     callback browse_destination();
+    callback browse_torrent_file();
+    callback browse_import_file();
 
-    width: 580px;
+    width: 600px;
     border-radius: 12px;
     background: DesignTokens.surface-sidebar;
     border-width: 1px;
-    border-color: DesignTokens.border-focus;
+    border-color: DesignTokens.border-control;
     clip: true;
 
     VerticalLayout {
         padding: 20px;
-        spacing: 16px;
+        spacing: 14px;
+        alignment: start;
 
         // Modal Header
         HorizontalLayout {
             alignment: space-between;
 
             HorizontalLayout {
-                spacing: 8px;
+                spacing: 10px;
                 alignment: start;
 
-                Text {
-                    text: "📥";
-                    font-size: 16px;
-                    vertical-alignment: center;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 6px;
+                        background: DesignTokens.accent-fill.with-alpha(DesignTokens.is_light ? 0.12 : 0.22);
+
+                        VectorIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            name: "download";
+                            icon_color: DesignTokens.primary-blue;
+                            icon_size: 15px;
+                            stroke_width: 2.1;
+                        }
+                    }
                 }
 
                 Text {
                     text: "Add New Download";
                     font-size: 16px;
+                    font-family: DesignTokens.font-sans;
                     font-weight: 700;
                     color: DesignTokens.text-primary;
                     vertical-alignment: center;
@@ -172,21 +218,35 @@ export component AddDownloadModal inherits Rectangle {
             }
 
             Rectangle {
-                width: 28px;
-                height: 28px;
+                width: 30px;
+                height: 30px;
                 border-radius: 6px;
                 background: close_touch.has-hover ? DesignTokens.surface-hover : transparent;
+                border-width: close_focus.has-focus ? 2px : 0px;
+                border-color: DesignTokens.border-focus;
 
-                close_touch := TouchArea {
-                    clicked => { root.cancel(); }
+                close_focus := FocusScope {
+                    accessible-role: button;
+                    accessible-label: "Close Add New Download dialog";
+                    accessible-action-default => { root.cancel(); }
+                    key-pressed(event) => {
+                        if event.text == Key.Return || event.text == " " {
+                            root.cancel();
+                            return accept;
+                        }
+                        reject
+                    }
+                    close_touch := TouchArea {
+                        clicked => { root.cancel(); }
+                    }
                 }
 
-                Text {
-                    text: "✕";
-                    font-size: 14px;
-                    color: DesignTokens.text-secondary;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                VectorIcon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    name: "close";
+                    icon_color: DesignTokens.text-secondary;
+                    icon_size: 14px;
                 }
             }
         }
@@ -205,41 +265,41 @@ export component AddDownloadModal inherits Rectangle {
 
                 TabButton {
                     label: "URL (HTTP/S)";
-                    icon: "🔗";
-                    is-active: root.active_tab == 0;
-                    clicked => { root.active_tab = 0; }
+                    icon_name: "link";
+                    is-active: root.form_data.active_tab == 0;
+                    clicked => { root.form_data.active_tab = 0; }
                 }
 
                 TabButton {
-                    label: "Torrent";
-                    icon: "🧲";
-                    badge: "M4";
-                    is-active: root.active_tab == 1;
-                    is-disabled: true;
+                    label: "Torrent / Magnet";
+                    icon_name: "swarm";
+                    is-active: root.form_data.active_tab == 1;
+                    clicked => { root.form_data.active_tab = 1; }
                 }
 
                 TabButton {
                     label: "Batch Links";
-                    icon: "📑";
-                    is-active: root.active_tab == 2;
-                    clicked => { root.active_tab = 2; }
+                    icon_name: "list";
+                    is-active: root.form_data.active_tab == 2;
+                    clicked => { root.form_data.active_tab = 2; }
                 }
 
                 TabButton {
                     label: "Import File";
-                    icon: "📄";
-                    is-active: root.active_tab == 3;
-                    clicked => { root.active_tab = 3; }
+                    icon_name: "file-text";
+                    is-active: root.form_data.active_tab == 3;
+                    clicked => { root.form_data.active_tab = 3; }
                 }
             }
         }
 
-        // URL Input Well
-        VerticalLayout {
+        // TAB 0: Single URL (HTTP/S or HLS/DASH)
+        if root.form_data.active_tab == 0 : VerticalLayout {
+            alignment: start;
             spacing: 6px;
 
             Text {
-                text: "Source URL";
+                text: "Source URL (HTTP/HTTPS, HLS .m3u8, DASH .mpd)";
                 font-size: 12px;
                 font-weight: 600;
                 color: DesignTokens.text-secondary;
@@ -248,9 +308,9 @@ export component AddDownloadModal inherits Rectangle {
             Rectangle {
                 height: 38px;
                 background: DesignTokens.surface-input;
-                border-radius: 6px;
-                border-width: 1px;
-                border-color: url_input.has-focus ? DesignTokens.border-selected : DesignTokens.border-hairline;
+                border-radius: 7px;
+                border-width: url_input.has-focus ? 2px : 1px;
+                border-color: url_input.has-focus ? DesignTokens.border-focus : DesignTokens.border-control;
 
                 HorizontalLayout {
                     padding-left: 10px;
@@ -258,45 +318,71 @@ export component AddDownloadModal inherits Rectangle {
                     spacing: 8px;
 
                     Rectangle {
+                        horizontal-stretch: 1.0;
                         clip: true;
 
                         if url_input.text == "" : Text {
-                            text: "https://example.com/file.zip or magnet link";
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            text: "https://example.com/archive.tar.gz";
                             font-size: 12px;
+                            font-family: DesignTokens.font-mono;
                             color: DesignTokens.text-muted;
+                            horizontal-alignment: left;
                             vertical-alignment: center;
                         }
 
                         url_input := TextInput {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
                             text <=> root.form_data.url;
                             font-size: 12px;
+                            font-family: DesignTokens.font-mono;
                             color: DesignTokens.text-primary;
                             vertical-alignment: center;
+                            accessible-role: text-input;
+                            accessible-label: "Source URL";
                         }
                     }
 
-                    // Paste button
-                    Rectangle {
-                        width: 60px;
-                        height: 28px;
-                        border-radius: 4px;
-                        background: paste_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
-                        border-width: 1px;
-                        border-color: DesignTokens.border-hairline;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 68px;
+                            height: 26px;
+                            border-radius: 5px;
+                            background: paste_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
+                            border-width: 1px;
+                            border-color: DesignTokens.border-control;
 
-                        paste_touch := TouchArea {
-                            clicked => { root.paste_clipboard(); }
-                        }
+                            paste_touch := TouchArea {
+                                accessible-role: button;
+                                accessible-label: "Paste URL from clipboard";
+                                clicked => { root.paste_clipboard(); }
+                            }
 
-                        HorizontalLayout {
-                            alignment: center;
-                            spacing: 4px;
-                            Text {
-                                text: "📋 Paste";
-                                font-size: 11px;
-                                font-weight: 600;
-                                color: DesignTokens.text-primary;
-                                vertical-alignment: center;
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 4px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    VectorIcon {
+                                        name: "paste";
+                                        icon_color: DesignTokens.text-primary;
+                                        icon_size: 11px;
+                                    }
+                                }
+                                Text {
+                                    text: "Paste";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: DesignTokens.text-primary;
+                                    vertical-alignment: center;
+                                }
                             }
                         }
                     }
@@ -304,13 +390,223 @@ export component AddDownloadModal inherits Rectangle {
             }
         }
 
-        // Destination Path & Filename Row
+        // TAB 1: Torrent / Magnet
+        if root.form_data.active_tab == 1 : VerticalLayout {
+            alignment: start;
+            spacing: 6px;
+
+            Text {
+                text: "Magnet URI or Local .torrent File";
+                font-size: 12px;
+                font-weight: 600;
+                color: DesignTokens.text-secondary;
+            }
+
+            Rectangle {
+                height: 38px;
+                background: DesignTokens.surface-input;
+                border-radius: 7px;
+                border-width: torrent_input.has-focus ? 2px : 1px;
+                border-color: torrent_input.has-focus ? DesignTokens.border-focus : DesignTokens.border-control;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 6px;
+                    spacing: 8px;
+
+                    Rectangle {
+                        horizontal-stretch: 1.0;
+                        clip: true;
+
+                        if torrent_input.text == "" : Text {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            text: "magnet:?xt=urn:btih:... or path to .torrent file";
+                            font-size: 12px;
+                            font-family: DesignTokens.font-mono;
+                            color: DesignTokens.text-muted;
+                            horizontal-alignment: left;
+                            vertical-alignment: center;
+                        }
+
+                        torrent_input := TextInput {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            text <=> root.form_data.torrent_source;
+                            font-size: 12px;
+                            font-family: DesignTokens.font-mono;
+                            color: DesignTokens.text-primary;
+                            vertical-alignment: center;
+                            accessible-role: text-input;
+                            accessible-label: "Magnet link or torrent file path";
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 106px;
+                            height: 26px;
+                            border-radius: 5px;
+                            background: torrent_browse_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
+                            border-width: 1px;
+                            border-color: DesignTokens.border-control;
+
+                            torrent_browse_touch := TouchArea {
+                                accessible-role: button;
+                                accessible-label: "Choose .torrent file";
+                                clicked => { root.browse_torrent_file(); }
+                            }
+
+                            HorizontalLayout {
+                                alignment: center;
+                                Text {
+                                    text: "Choose .torrent";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: DesignTokens.text-primary;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // TAB 2: Batch Links
+        if root.form_data.active_tab == 2 : VerticalLayout {
+            alignment: start;
+            spacing: 6px;
+
+            Text {
+                text: "Batch URLs (one link per line)";
+                font-size: 12px;
+                font-weight: 600;
+                color: DesignTokens.text-secondary;
+            }
+
+            Rectangle {
+                height: 100px;
+                background: transparent;
+
+                TextEdit {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    text <=> root.form_data.batch_urls;
+                    font-size: 12px;
+                }
+            }
+        }
+
+        // TAB 3: Import File
+        if root.form_data.active_tab == 3 : VerticalLayout {
+            alignment: start;
+            spacing: 8px;
+
+            Text {
+                text: "Import URL List (.txt, .urls, .list)";
+                font-size: 12px;
+                font-weight: 600;
+                color: DesignTokens.text-secondary;
+            }
+
+            Rectangle {
+                height: 38px;
+                background: DesignTokens.surface-input;
+                border-radius: 7px;
+                border-width: import_input.has-focus ? 2px : 1px;
+                border-color: import_input.has-focus ? DesignTokens.border-focus : DesignTokens.border-control;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 6px;
+                    spacing: 8px;
+
+                    Rectangle {
+                        horizontal-stretch: 1.0;
+                        clip: true;
+
+                        if import_input.text == "" : Text {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            text: "Select a plain-text file containing one URL per line...";
+                            font-size: 12px;
+                            color: DesignTokens.text-muted;
+                            horizontal-alignment: left;
+                            vertical-alignment: center;
+                        }
+
+                        import_input := TextInput {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            text <=> root.form_data.import_file_path;
+                            font-size: 12px;
+                            font-family: DesignTokens.font-mono;
+                            color: DesignTokens.text-primary;
+                            vertical-alignment: center;
+                            accessible-role: text-input;
+                            accessible-label: "URL list file path";
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 96px;
+                            height: 26px;
+                            border-radius: 5px;
+                            background: import_browse_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
+                            border-width: 1px;
+                            border-color: DesignTokens.border-control;
+
+                            import_browse_touch := TouchArea {
+                                accessible-role: button;
+                                accessible-label: "Choose URL list file";
+                                clicked => { root.browse_import_file(); }
+                            }
+
+                            HorizontalLayout {
+                                alignment: center;
+                                Text {
+                                    text: "Choose File...";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: DesignTokens.text-primary;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: root.imported_url_count > 0
+                      ? (root.imported_url_count + " valid URLs ready to queue from file.")
+                      : "Lines starting with # and blank lines are skipped automatically.";
+                font-size: 11px;
+                color: root.imported_url_count > 0 ? DesignTokens.status-green : DesignTokens.text-secondary;
+            }
+        }
+
+        // Destination Path & Optional Filename
         HorizontalLayout {
             spacing: 12px;
 
-            // Destination Folder
             VerticalLayout {
                 horizontal-stretch: 1.0;
+                alignment: start;
                 spacing: 6px;
 
                 Text {
@@ -323,9 +619,9 @@ export component AddDownloadModal inherits Rectangle {
                 Rectangle {
                     height: 36px;
                     background: DesignTokens.surface-input;
-                    border-radius: 6px;
-                    border-width: 1px;
-                    border-color: dest_input.has-focus ? DesignTokens.border-selected : DesignTokens.border-hairline;
+                    border-radius: 7px;
+                    border-width: dest_input.has-focus ? 2px : 1px;
+                    border-color: dest_input.has-focus ? DesignTokens.border-focus : DesignTokens.border-control;
 
                     HorizontalLayout {
                         padding-left: 10px;
@@ -333,35 +629,49 @@ export component AddDownloadModal inherits Rectangle {
                         spacing: 6px;
 
                         Rectangle {
+                            horizontal-stretch: 1.0;
                             clip: true;
+
                             dest_input := TextInput {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height;
                                 text <=> root.form_data.destination_path;
                                 font-size: 12px;
+                                font-family: DesignTokens.font-mono;
                                 color: DesignTokens.text-primary;
                                 vertical-alignment: center;
+                                accessible-role: text-input;
+                                accessible-label: "Save directory";
                             }
                         }
 
-                        Rectangle {
-                            width: 68px;
-                            height: 26px;
-                            border-radius: 4px;
-                            background: browse_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
-                            border-width: 1px;
-                            border-color: DesignTokens.border-hairline;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 68px;
+                                height: 24px;
+                                border-radius: 5px;
+                                background: browse_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
+                                border-width: 1px;
+                                border-color: DesignTokens.border-control;
 
-                            browse_touch := TouchArea {
-                                clicked => { root.browse_destination(); }
-                            }
+                                browse_touch := TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: "Browse destination folder";
+                                    clicked => { root.browse_destination(); }
+                                }
 
-                            HorizontalLayout {
-                                alignment: center;
-                                Text {
-                                    text: "Browse...";
-                                    font-size: 11px;
-                                    font-weight: 500;
-                                    color: DesignTokens.text-primary;
-                                    vertical-alignment: center;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: "Browse...";
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: DesignTokens.text-primary;
+                                        vertical-alignment: center;
+                                    }
                                 }
                             }
                         }
@@ -369,9 +679,9 @@ export component AddDownloadModal inherits Rectangle {
                 }
             }
 
-            // Filename
-            VerticalLayout {
-                width: 160px;
+            if root.form_data.active_tab == 0 : VerticalLayout {
+                width: 170px;
+                alignment: start;
                 spacing: 6px;
 
                 Text {
@@ -384,9 +694,9 @@ export component AddDownloadModal inherits Rectangle {
                 Rectangle {
                     height: 36px;
                     background: DesignTokens.surface-input;
-                    border-radius: 6px;
-                    border-width: 1px;
-                    border-color: fn_input.has-focus ? DesignTokens.border-selected : DesignTokens.border-hairline;
+                    border-radius: 7px;
+                    border-width: fn_input.has-focus ? 2px : 1px;
+                    border-color: fn_input.has-focus ? DesignTokens.border-focus : DesignTokens.border-control;
 
                     HorizontalLayout {
                         padding-left: 10px;
@@ -396,17 +706,28 @@ export component AddDownloadModal inherits Rectangle {
                             clip: true;
 
                             if fn_input.text == "" : Text {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height;
                                 text: "Auto-detect";
                                 font-size: 12px;
                                 color: DesignTokens.text-muted;
+                                horizontal-alignment: left;
                                 vertical-alignment: center;
                             }
 
                             fn_input := TextInput {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height;
                                 text <=> root.form_data.filename;
                                 font-size: 12px;
                                 color: DesignTokens.text-primary;
                                 vertical-alignment: center;
+                                accessible-role: text-input;
+                                accessible-label: "Optional output filename";
                             }
                         }
                     }
@@ -414,8 +735,8 @@ export component AddDownloadModal inherits Rectangle {
             }
         }
 
-        // Parallel Connections Stepper
-        HorizontalLayout {
+        // Connections Slider / Stepper
+        if root.form_data.active_tab != 1 : HorizontalLayout {
             spacing: 12px;
             alignment: space-between;
 
@@ -439,14 +760,16 @@ export component AddDownloadModal inherits Rectangle {
                 spacing: 8px;
 
                 Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    border-radius: 4px;
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 6px;
                     background: minus_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
                     border-width: 1px;
-                    border-color: DesignTokens.border-hairline;
+                    border-color: DesignTokens.border-control;
 
                     minus_touch := TouchArea {
+                        accessible-role: button;
+                        accessible-label: "Decrease parallel connections";
                         clicked => {
                             if root.form_data.connections > 1 {
                                 root.form_data.connections -= 1;
@@ -465,16 +788,17 @@ export component AddDownloadModal inherits Rectangle {
                 }
 
                 Rectangle {
-                    width: 44px;
-                    height: 28px;
-                    border-radius: 4px;
-                    background: DesignTokens.surface-inset;
+                    width: 46px;
+                    height: 30px;
+                    border-radius: 6px;
+                    background: DesignTokens.surface-input;
                     border-width: 1px;
                     border-color: DesignTokens.border-hairline;
 
                     Text {
                         text: "\{root.form_data.connections}";
                         font-size: 13px;
+                        font-family: DesignTokens.font-mono;
                         font-weight: 700;
                         color: DesignTokens.primary-blue;
                         horizontal-alignment: center;
@@ -483,14 +807,16 @@ export component AddDownloadModal inherits Rectangle {
                 }
 
                 Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    border-radius: 4px;
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 6px;
                     background: plus_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
                     border-width: 1px;
-                    border-color: DesignTokens.border-hairline;
+                    border-color: DesignTokens.border-control;
 
                     plus_touch := TouchArea {
+                        accessible-role: button;
+                        accessible-label: "Increase parallel connections";
                         clicked => {
                             if root.form_data.connections < 32 {
                                 root.form_data.connections += 1;
@@ -510,30 +836,34 @@ export component AddDownloadModal inherits Rectangle {
             }
         }
 
-        // Collapsible Advanced Options Toggle
-        Rectangle {
+        // Collapsible Advanced Options Toggle (URL tab)
+        if root.form_data.active_tab == 0 : Rectangle {
             height: 32px;
             border-radius: 6px;
             background: adv_touch.has-hover ? DesignTokens.surface-hover : transparent;
 
             adv_touch := TouchArea {
+                accessible-role: button;
+                accessible-label: "Toggle Advanced Options";
                 clicked => { root.is_advanced_open = !root.is_advanced_open; }
             }
 
             HorizontalLayout {
-                padding-left: 4px;
-                padding-right: 4px;
-                spacing: 6px;
+                padding-left: 6px;
+                padding-right: 6px;
+                spacing: 8px;
 
-                Text {
-                    text: root.is_advanced_open ? "▲" : "▼";
-                    font-size: 10px;
-                    color: DesignTokens.text-secondary;
-                    vertical-alignment: center;
+                VerticalLayout {
+                    alignment: center;
+                    VectorIcon {
+                        name: root.is_advanced_open ? "chevron-up" : "chevron-down";
+                        icon_color: DesignTokens.text-secondary;
+                        icon_size: 12px;
+                    }
                 }
 
                 Text {
-                    text: "Advanced Options (HTTP Headers, Cookies & Vault)";
+                    text: "Advanced Options (HTTP Headers, Cookies & Credential Vault)";
                     font-size: 12px;
                     font-weight: 600;
                     color: DesignTokens.text-secondary;
@@ -543,10 +873,10 @@ export component AddDownloadModal inherits Rectangle {
         }
 
         // Expanded Advanced Options Drawer
-        if root.is_advanced_open : VerticalLayout {
+        if root.form_data.active_tab == 0 && root.is_advanced_open : VerticalLayout {
+            alignment: start;
             spacing: 10px;
 
-            // Referer
             HorizontalLayout {
                 spacing: 12px;
 
@@ -557,15 +887,16 @@ export component AddDownloadModal inherits Rectangle {
                     Text {
                         text: "Custom Referer";
                         font-size: 11px;
-                        color: DesignTokens.text-muted;
+                        font-weight: 600;
+                        color: DesignTokens.text-secondary;
                     }
 
                     Rectangle {
                         height: 32px;
                         background: DesignTokens.surface-input;
-                        border-radius: 4px;
+                        border-radius: 6px;
                         border-width: 1px;
-                        border-color: DesignTokens.border-hairline;
+                        border-color: DesignTokens.border-control;
 
                         HorizontalLayout {
                             padding-left: 8px;
@@ -573,6 +904,7 @@ export component AddDownloadModal inherits Rectangle {
                             TextInput {
                                 text <=> root.form_data.referer;
                                 font-size: 11px;
+                                font-family: DesignTokens.font-mono;
                                 color: DesignTokens.text-primary;
                                 vertical-alignment: center;
                             }
@@ -587,15 +919,16 @@ export component AddDownloadModal inherits Rectangle {
                     Text {
                         text: "Custom User-Agent";
                         font-size: 11px;
-                        color: DesignTokens.text-muted;
+                        font-weight: 600;
+                        color: DesignTokens.text-secondary;
                     }
 
                     Rectangle {
                         height: 32px;
                         background: DesignTokens.surface-input;
-                        border-radius: 4px;
+                        border-radius: 6px;
                         border-width: 1px;
-                        border-color: DesignTokens.border-hairline;
+                        border-color: DesignTokens.border-control;
 
                         HorizontalLayout {
                             padding-left: 8px;
@@ -603,6 +936,7 @@ export component AddDownloadModal inherits Rectangle {
                             TextInput {
                                 text <=> root.form_data.user_agent;
                                 font-size: 11px;
+                                font-family: DesignTokens.font-mono;
                                 color: DesignTokens.text-primary;
                                 vertical-alignment: center;
                             }
@@ -611,22 +945,22 @@ export component AddDownloadModal inherits Rectangle {
                 }
             }
 
-            // HTTP Cookies
             VerticalLayout {
                 spacing: 4px;
 
                 Text {
-                    text: "HTTP Cookies (e.g. cf_clearance=...; session=...)";
+                    text: "HTTP Cookies (e.g. session=...; token=...)";
                     font-size: 11px;
-                    color: DesignTokens.text-muted;
+                    font-weight: 600;
+                    color: DesignTokens.text-secondary;
                 }
 
                 Rectangle {
                     height: 32px;
                     background: DesignTokens.surface-input;
-                    border-radius: 4px;
+                    border-radius: 6px;
                     border-width: 1px;
-                    border-color: DesignTokens.border-hairline;
+                    border-color: DesignTokens.border-control;
 
                     HorizontalLayout {
                         padding-left: 8px;
@@ -634,6 +968,7 @@ export component AddDownloadModal inherits Rectangle {
                         TextInput {
                             text <=> root.form_data.cookies;
                             font-size: 11px;
+                            font-family: DesignTokens.font-mono;
                             color: DesignTokens.text-primary;
                             vertical-alignment: center;
                         }
@@ -641,29 +976,34 @@ export component AddDownloadModal inherits Rectangle {
                 }
             }
 
-            // Vault checkbox
             HorizontalLayout {
                 spacing: 8px;
 
-                Rectangle {
-                    width: 18px;
-                    height: 18px;
-                    border-radius: 4px;
-                    border-width: 1px;
-                    border-color: root.form_data.store_in_vault ? DesignTokens.primary-blue : DesignTokens.border-hairline;
-                    background: root.form_data.store_in_vault ? DesignTokens.primary-blue : DesignTokens.surface-input;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 18px;
+                        height: 18px;
+                        border-radius: 4px;
+                        border-width: 1px;
+                        border-color: root.form_data.store_in_vault ? DesignTokens.accent-fill : DesignTokens.border-control;
+                        background: root.form_data.store_in_vault ? DesignTokens.accent-fill : DesignTokens.surface-input;
 
-                    check_touch := TouchArea {
-                        clicked => { root.form_data.store_in_vault = !root.form_data.store_in_vault; }
-                    }
+                        check_touch := TouchArea {
+                            accessible-role: checkbox;
+                            accessible-label: "Store credentials in OS Credential Vault";
+                            accessible-checked: root.form_data.store_in_vault;
+                            clicked => { root.form_data.store_in_vault = !root.form_data.store_in_vault; }
+                        }
 
-                    if root.form_data.store_in_vault : Text {
-                        text: "✓";
-                        font-size: 12px;
-                        font-weight: 700;
-                        color: #ffffff;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                        if root.form_data.store_in_vault : VectorIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            name: "check";
+                            icon_color: DesignTokens.text-on-accent;
+                            icon_size: 12px;
+                            stroke_width: 2.4;
+                        }
                     }
                 }
 
@@ -678,8 +1018,8 @@ export component AddDownloadModal inherits Rectangle {
 
         // Action Footer
         HorizontalLayout {
-            padding-top: 8px;
-            spacing: 12px;
+            padding-top: 6px;
+            spacing: 10px;
             alignment: end;
 
             DialogButton {
@@ -689,8 +1029,9 @@ export component AddDownloadModal inherits Rectangle {
             }
 
             DialogButton {
-                text: "Add Download";
-                icon: "📥";
+                text: root.form_data.active_tab == 1 ? "Add Torrent" :
+                      (root.form_data.active_tab == 2 || root.form_data.active_tab == 3) ? "Queue All" : "Add Download";
+                icon_name: "download";
                 is-primary: true;
                 clicked => { root.submit(root.form_data); }
             }
