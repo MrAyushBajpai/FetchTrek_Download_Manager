@@ -1,12 +1,12 @@
 use std::rc::Rc;
 
-use fetchtrek_ipc::TaskSummary;
+use fetchtrek_ipc::{TaskProgress, TaskSummary, TelemetrySnapshot};
 use fetchtrek_types::TaskState;
 use fetchtrek_ui::clipboard::{
     inspect_clipboard_for_url, read_clipboard_text, write_clipboard_text,
 };
 use fetchtrek_ui::config::resolve_destination_file_path;
-use fetchtrek_ui::store::TaskStore;
+use fetchtrek_ui::store::{format_eta, TaskModelRecord, TaskStore};
 use fetchtrek_ui::{MainWindow, TaskDisplayStatus, TaskRowData};
 use slint::{Model, VecModel};
 
@@ -197,5 +197,71 @@ fn test_resolve_destination_file_path() {
         empty_resolved.file_name().and_then(|n| n.to_str()),
         Some("100Mb.dat"),
         "Empty destination must fall back to default downloads dir joined with filename"
+    );
+}
+
+#[test]
+fn test_format_eta_unknown_total_bytes_returns_placeholder() {
+    assert_eq!(format_eta(0, 500, 100), "--:--:--");
+    assert_eq!(format_eta(1000, 1000, 100), "Done");
+    assert_eq!(format_eta(1000, 500, 100), "00:00:05");
+}
+
+#[test]
+fn test_apply_telemetry_updates_total_bytes_progress_eta_and_chunks() {
+    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
+        Ok(Ok(w)) => w,
+        Ok(Err(e)) => {
+            eprintln!("Skipping UI window test in headless environment without display: {e}");
+            return;
+        }
+        Err(_) => {
+            eprintln!("Skipping UI window test: backend platform initialization panicked");
+            return;
+        }
+    };
+    let model = Rc::new(VecModel::<TaskRowData>::default());
+    let mut store = TaskStore::new(model.clone());
+
+    let mut record = TaskModelRecord::new(
+        1,
+        "100Mb.dat".to_string(),
+        "https://proof.ovh.net/files/100Mb.dat".to_string(),
+        "C:\\Downloads\\100Mb.dat".to_string(),
+    );
+    record.connection_count = 4;
+    record.status = TaskState::Transferring;
+    store.add_task(record, &window);
+
+    let snapshot = TelemetrySnapshot {
+        timestamp_ms: 1_000,
+        global_download_speed_bps: 100,
+        global_upload_speed_bps: 0,
+        active_task_count: 1,
+        tasks: vec![TaskProgress {
+            task_id: 1,
+            downloaded_bytes: 500,
+            total_bytes: 1_000,
+            speed_bps: 100,
+            active_connections: 4,
+            status: TaskState::Transferring,
+        }],
+    };
+
+    store.apply_telemetry(&snapshot, &window);
+
+    let row = model.row_data(0).expect("row 0");
+    assert_eq!(row.total_size_formatted.as_str(), "1000 B");
+    assert!((row.progress - 0.5).abs() < 0.001);
+    assert_eq!(row.progress_percent_formatted.as_str(), "50.0%");
+    assert_eq!(row.eta_formatted.as_str(), "00:00:05");
+
+    let inspector = window.get_inspector_details();
+    assert_eq!(inspector.total_size_formatted.as_str(), "1000 B");
+    assert_eq!(inspector.eta_formatted.as_str(), "00:00:05");
+    assert_eq!(inspector.chunks.row_count(), 4);
+    assert!(
+        inspector.chunks.row_data(0).unwrap().width_ratio > 0.0,
+        "Chunk slices must have non-zero width once total_bytes arrives"
     );
 }

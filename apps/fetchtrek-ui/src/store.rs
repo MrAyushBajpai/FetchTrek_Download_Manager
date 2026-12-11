@@ -62,7 +62,7 @@ pub fn format_eta(total_bytes: u64, downloaded_bytes: u64, speed_bps: u64) -> St
     if total_bytes > 0 && downloaded_bytes >= total_bytes {
         return "Done".to_string();
     }
-    if speed_bps == 0 {
+    if total_bytes == 0 || speed_bps == 0 {
         return "--:--:--".to_string();
     }
 
@@ -384,6 +384,9 @@ impl TaskStore {
         for p in &snapshot.tasks {
             if let Some(record) = self.tasks.get_mut(&p.task_id) {
                 let old_status = record.status;
+                if p.total_bytes > 0 {
+                    record.total_bytes = p.total_bytes;
+                }
                 record.downloaded_bytes = p.downloaded_bytes;
                 record.speed_bps = p.speed_bps;
                 record.status = p.status;
