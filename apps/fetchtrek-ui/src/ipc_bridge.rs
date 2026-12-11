@@ -1,10 +1,11 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use fetchtrek_ipc::{
     decode_response, decode_telemetry, encode_request, IpcClient, IpcRequest, IpcResponse,
-    MessageType,
+    MessageType, TelemetrySnapshot,
 };
 use slint::SharedString;
 use tokio::sync::mpsc;
@@ -56,6 +57,30 @@ pub fn start_ipc_bridge(weak_window: slint::Weak<MainWindow>) -> IpcBridgeHandle
     handle
 }
 
+/// Returns true when any previously active task ID is missing from the latest telemetry snapshot.
+pub fn detect_missing_active_tasks(
+    prev_active: &HashSet<i64>,
+    snapshot: &TelemetrySnapshot,
+) -> bool {
+    prev_active
+        .iter()
+        .any(|id| !snapshot.tasks.iter().any(|p| p.task_id == *id))
+}
+
+async fn request_task_list(
+    stream: &mut fetchtrek_ipc::IpcStream,
+    correlation_gen: &AtomicU32,
+) -> bool {
+    let list_req = IpcRequest::ListTasks {
+        status_filter: None,
+    };
+    let corr = correlation_gen.fetch_add(1, Ordering::Relaxed);
+    if let Ok(frame) = encode_request(&list_req, corr) {
+        return stream.write_frame(&frame).await.is_ok();
+    }
+    false
+}
+
 async fn run_bridge_worker(
     weak_window: slint::Weak<MainWindow>,
     mut command_rx: mpsc::Receiver<UiCommand>,
@@ -71,14 +96,14 @@ async fn run_bridge_worker(
             Ok(mut stream) => {
                 backoff = Duration::from_millis(500);
                 set_ui_daemon_status(&weak_window, "Connected");
+                let mut known_active_ids: HashSet<i64> = HashSet::new();
 
                 // Request initial task list
-                let list_req = IpcRequest::ListTasks {
-                    status_filter: None,
-                };
-                let corr = correlation_gen.fetch_add(1, Ordering::Relaxed);
-                if let Ok(frame) = encode_request(&list_req, corr) {
-                    let _ = stream.write_frame(&frame).await;
+                if !request_task_list(&mut stream, &correlation_gen).await {
+                    set_ui_daemon_status(&weak_window, "Disconnected");
+                    sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_millis(4000));
+                    continue;
                 }
 
                 // Session loop
@@ -89,6 +114,18 @@ async fn run_bridge_worker(
                                 Ok(frame) => {
                                     if frame.header.message_type == MessageType::Event.as_u8() {
                                         if let Ok(snapshot) = decode_telemetry(&frame) {
+                                            if detect_missing_active_tasks(&known_active_ids, &snapshot)
+                                                && !request_task_list(&mut stream, &correlation_gen).await
+                                            {
+                                                break;
+                                            }
+                                            known_active_ids = snapshot
+                                                .tasks
+                                                .iter()
+                                                .filter(|p| p.status.is_active())
+                                                .map(|p| p.task_id)
+                                                .collect();
+
                                             let weak = weak_window.clone();
                                             let _ = slint::invoke_from_event_loop(move || {
                                                 if let Some(win) = weak.upgrade() {
@@ -100,11 +137,16 @@ async fn run_bridge_worker(
                                         }
                                     } else if frame.header.message_type == MessageType::Response.as_u8() {
                                         if let Ok((IpcResponse::TaskList { tasks }, _)) = decode_response(&frame) {
+                                            known_active_ids = tasks
+                                                .iter()
+                                                .filter(|t| t.status.is_active())
+                                                .map(|t| t.id)
+                                                .collect();
                                             let weak = weak_window.clone();
                                             let _ = slint::invoke_from_event_loop(move || {
                                                 if let Some(win) = weak.upgrade() {
                                                     with_store_mut(|st| {
-                                                        st.set_initial_tasks(tasks, &win);
+                                                        st.sync_tasks(tasks, &win);
                                                     });
                                                 }
                                             });

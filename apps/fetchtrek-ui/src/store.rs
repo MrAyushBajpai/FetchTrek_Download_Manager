@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use fetchtrek_ipc::{TaskProgress, TaskSummary, TelemetrySnapshot};
@@ -332,33 +332,64 @@ impl TaskStore {
     pub fn set_initial_tasks(&mut self, summaries: Vec<TaskSummary>, window: &MainWindow) {
         self.tasks.clear();
         self.id_order.clear();
+        self.sync_tasks(summaries, window);
+    }
+
+    /// Reconciles the UI task store with authoritative daemon summaries while preserving UI state.
+    pub fn sync_tasks(&mut self, summaries: Vec<TaskSummary>, window: &MainWindow) {
+        let mut new_order = Vec::with_capacity(summaries.len());
+        let mut seen = HashSet::with_capacity(summaries.len());
 
         for summary in summaries {
+            seen.insert(summary.id);
+            new_order.push(summary.id);
             let file_type = extract_file_type(&summary.filename);
-            let mut record = TaskModelRecord {
-                id: summary.id,
-                filename: summary.filename,
-                file_type,
-                source_url: summary.url,
-                destination_path: summary.destination_path,
-                connection_count: 4,
-                total_bytes: summary.total_bytes,
-                downloaded_bytes: summary.downloaded_bytes,
-                speed_bps: summary.speed_bps,
-                status: summary.status,
-                is_selected: false,
-                speed_history: [0; 60],
-                speed_idx: 0,
-            };
-            if record.speed_bps > 0 {
-                record.push_speed(record.speed_bps);
+
+            if let Some(existing) = self.tasks.get_mut(&summary.id) {
+                existing.filename = summary.filename;
+                existing.file_type = file_type;
+                existing.source_url = summary.url;
+                existing.destination_path = summary.destination_path;
+                if summary.total_bytes > 0 || summary.status == TaskState::Completed {
+                    existing.total_bytes = summary.total_bytes;
+                }
+                existing.downloaded_bytes = summary.downloaded_bytes;
+                existing.speed_bps = summary.speed_bps;
+                existing.status = summary.status;
+                if summary.speed_bps > 0 {
+                    existing.push_speed(summary.speed_bps);
+                }
+            } else {
+                let mut record = TaskModelRecord {
+                    id: summary.id,
+                    filename: summary.filename,
+                    file_type,
+                    source_url: summary.url,
+                    destination_path: summary.destination_path,
+                    connection_count: 4,
+                    total_bytes: summary.total_bytes,
+                    downloaded_bytes: summary.downloaded_bytes,
+                    speed_bps: summary.speed_bps,
+                    status: summary.status,
+                    is_selected: false,
+                    speed_history: [0; 60],
+                    speed_idx: 0,
+                };
+                if record.speed_bps > 0 {
+                    record.push_speed(record.speed_bps);
+                }
+                self.tasks.insert(summary.id, record);
             }
-            self.id_order.push(summary.id);
-            self.tasks.insert(summary.id, record);
         }
 
-        if self.selected_task_id.is_none() && !self.id_order.is_empty() {
-            self.selected_task_id = Some(self.id_order[0]);
+        self.tasks.retain(|id, _| seen.contains(id));
+        self.id_order = new_order;
+
+        if self
+            .selected_task_id
+            .is_none_or(|id| !self.tasks.contains_key(&id))
+        {
+            self.selected_task_id = self.id_order.first().copied();
         }
 
         self.rebuild_slint_model(window);

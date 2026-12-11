@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use fetchtrek_ipc::{TaskProgress, TaskSummary, TelemetrySnapshot};
@@ -6,6 +7,7 @@ use fetchtrek_ui::clipboard::{
     inspect_clipboard_for_url, read_clipboard_text, write_clipboard_text,
 };
 use fetchtrek_ui::config::resolve_destination_file_path;
+use fetchtrek_ui::ipc_bridge::detect_missing_active_tasks;
 use fetchtrek_ui::store::{format_eta, TaskModelRecord, TaskStore};
 use fetchtrek_ui::{MainWindow, TaskDisplayStatus, TaskRowData};
 use slint::{Model, VecModel};
@@ -264,4 +266,86 @@ fn test_apply_telemetry_updates_total_bytes_progress_eta_and_chunks() {
         inspector.chunks.row_data(0).unwrap().width_ratio > 0.0,
         "Chunk slices must have non-zero width once total_bytes arrives"
     );
+}
+
+#[test]
+fn test_sync_tasks_reconciles_completion_and_preserves_history_and_selection() {
+    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
+        Ok(Ok(w)) => w,
+        Ok(Err(e)) => {
+            eprintln!("Skipping UI window test in headless environment without display: {e}");
+            return;
+        }
+        Err(_) => {
+            eprintln!("Skipping UI window test: backend platform initialization panicked");
+            return;
+        }
+    };
+    let model = Rc::new(VecModel::<TaskRowData>::default());
+    let mut store = TaskStore::new(model.clone());
+
+    let mut active_summary = make_test_summaries().into_iter().next().unwrap();
+    active_summary.id = 7;
+    active_summary.total_bytes = 1_000;
+    active_summary.downloaded_bytes = 500;
+    active_summary.speed_bps = 2_000_000;
+    active_summary.status = TaskState::Transferring;
+
+    store.set_initial_tasks(vec![active_summary.clone()], &window);
+    assert_eq!(store.selected_task_id, Some(7));
+
+    let mut completed_summary = active_summary;
+    completed_summary.downloaded_bytes = 1_000;
+    completed_summary.speed_bps = 0;
+    completed_summary.status = TaskState::Completed;
+    completed_summary.progress_percent = 100.0;
+
+    store.sync_tasks(vec![completed_summary], &window);
+
+    let row = model.row_data(0).expect("row 0");
+    assert_eq!(row.status, TaskDisplayStatus::Completed);
+    assert!((row.progress - 1.0).abs() < 0.001);
+    assert_eq!(window.get_count_completed(), 1);
+    assert_eq!(window.get_count_downloading(), 0);
+    assert_eq!(store.selected_task_id, Some(7));
+    let inspector = window.get_inspector_details();
+    assert_ne!(
+        inspector.peak_speed_formatted.as_str(),
+        "--",
+        "Existing speed history must be preserved across sync_tasks"
+    );
+}
+
+#[test]
+fn test_detect_missing_active_tasks() {
+    let mut active_ids = HashSet::from([1_i64]);
+    let still_active = TelemetrySnapshot {
+        timestamp_ms: 100,
+        global_download_speed_bps: 100,
+        global_upload_speed_bps: 0,
+        active_task_count: 1,
+        tasks: vec![TaskProgress {
+            task_id: 1,
+            downloaded_bytes: 50,
+            total_bytes: 100,
+            speed_bps: 100,
+            active_connections: 4,
+            status: TaskState::Transferring,
+        }],
+    };
+    assert!(!detect_missing_active_tasks(&active_ids, &still_active));
+
+    let finished_snapshot = TelemetrySnapshot {
+        timestamp_ms: 200,
+        global_download_speed_bps: 0,
+        global_upload_speed_bps: 0,
+        active_task_count: 0,
+        tasks: vec![],
+    };
+    assert!(detect_missing_active_tasks(&active_ids, &finished_snapshot));
+    active_ids.clear();
+    assert!(!detect_missing_active_tasks(
+        &active_ids,
+        &finished_snapshot
+    ));
 }
