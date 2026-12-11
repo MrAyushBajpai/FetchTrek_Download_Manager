@@ -248,6 +248,13 @@ pub async fn commit_staging_to_destination_ext(
         )));
     }
 
+    if dest.is_dir() {
+        return Err(DaemonError::Internal(format!(
+            "Destination path {:?} is a directory; refusing to overwrite directory",
+            dest
+        )));
+    }
+
     if dest.exists() {
         let backup = task_backup_path(dest);
         if backup.exists() {
@@ -441,9 +448,17 @@ impl TaskController {
         };
         validate_filename(&resolved_filename)?;
 
-        let resolved_dest = destination_path
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.default_download_dir.join(&resolved_filename));
+        let resolved_dest = match destination_path {
+            Some(dest_str) => {
+                let p = PathBuf::from(dest_str);
+                if p.is_dir() || dest_str.ends_with('/') || dest_str.ends_with('\\') {
+                    p.join(&resolved_filename)
+                } else {
+                    p
+                }
+            }
+            None => self.default_download_dir.join(&resolved_filename),
+        };
         validate_destination_path(&resolved_dest)?;
 
         let uuid = format!(

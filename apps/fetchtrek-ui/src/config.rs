@@ -94,3 +94,34 @@ pub fn save_settings(settings: &UserSettingsData) -> std::io::Result<()> {
     let json = serde_json::to_string_pretty(settings).map_err(std::io::Error::other)?;
     fs::write(path, json)
 }
+
+/// Resolves a destination input from the Save Directory field into a concrete target file path.
+pub fn resolve_destination_file_path(
+    raw_dest: &str,
+    filename: &str,
+    has_explicit_filename: bool,
+) -> String {
+    let trimmed = raw_dest.trim();
+    if trimmed.is_empty() {
+        return PathBuf::from(get_default_download_dir())
+            .join(filename)
+            .to_string_lossy()
+            .to_string();
+    }
+
+    let path = std::path::Path::new(trimmed);
+    let already_matches_filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == filename);
+
+    if path.is_dir()
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('\\')
+        || (has_explicit_filename && !already_matches_filename)
+    {
+        path.join(filename).to_string_lossy().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}

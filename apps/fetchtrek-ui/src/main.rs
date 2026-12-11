@@ -362,7 +362,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let cur_dest = settings_ref
                     .read()
                     .map(|s| s.default_download_path.clone())
-                    .unwrap_or_else(|_| "C:\\Downloads".to_string());
+                    .unwrap_or_else(|_| config::get_default_download_dir());
                 let cur_conns = settings_ref
                     .read()
                     .map(|s| s.default_connections)
@@ -429,30 +429,33 @@ fn main() -> Result<(), slint::PlatformError> {
                 win.set_show_add_modal(false);
                 let url = form.url.trim().to_string();
                 if !url.is_empty() {
-                    let dest = if form.destination_path.trim().is_empty() {
-                        None
-                    } else {
-                        Some(form.destination_path.trim().to_string())
-                    };
-                    let filename = if form.filename.trim().is_empty() {
+                    let explicit_filename = form.filename.trim();
+                    let filename = if explicit_filename.is_empty() {
                         url.rsplit('/')
                             .next()
                             .filter(|s| !s.is_empty())
                             .map(|s| s.split('?').next().unwrap_or(s).to_string())
                     } else {
-                        Some(form.filename.trim().to_string())
+                        Some(explicit_filename.to_string())
                     };
+                    let task_name = filename
+                        .clone()
+                        .unwrap_or_else(|| "download.bin".to_string());
+                    let dest_path = config::resolve_destination_file_path(
+                        form.destination_path.trim(),
+                        &task_name,
+                        !explicit_filename.is_empty(),
+                    );
+                    let dest = Some(dest_path.clone());
                     let conns = Some(form.connections as usize);
 
                     let _ = cmd_tx.try_send(UiCommand::AddTask {
                         url: url.clone(),
-                        destination_path: dest.clone(),
-                        filename: filename.clone(),
+                        destination_path: dest,
+                        filename,
                         connections: conns,
                     });
 
-                    let task_name = filename.unwrap_or_else(|| "download.bin".to_string());
-                    let dest_path = dest.unwrap_or_else(|| "C:\\Downloads".to_string());
                     let new_id = with_store(|st| st.tasks.keys().max().copied().unwrap_or(0) + 1)
                         .unwrap_or(1);
 

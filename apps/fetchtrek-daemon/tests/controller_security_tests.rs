@@ -4,8 +4,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fetchtrek_core::BandwidthLimiter;
 use fetchtrek_daemon::{
-    is_windows_reserved_device_name, task_staging_path, validate_destination_path,
-    validate_download_url, validate_filename, TaskController,
+    commit_staging_to_destination, is_windows_reserved_device_name, task_staging_path,
+    validate_destination_path, validate_download_url, validate_filename, TaskController,
 };
 use fetchtrek_persistence::Database;
 use fetchtrek_protocols::HttpTransport;
@@ -419,5 +419,68 @@ async fn test_cancel_joins_workers_before_cleanup() {
     assert!(
         !staging_file.exists(),
         "No dangling worker write may recreate staging file after cancel"
+    );
+}
+
+#[tokio::test]
+async fn test_add_task_with_directory_destination_joins_filename() {
+    let (server_url, _stop) = start_slow_mock_server().await;
+    let temp_dir = TempDirGuard::new("dir_dest_join");
+    let downloads_dir = temp_dir.path.join("Downloads");
+    std::fs::create_dir_all(&downloads_dir).expect("create Downloads dir");
+
+    let controller = create_test_controller(&temp_dir, 4);
+    let dir_str = downloads_dir.to_str().unwrap();
+
+    let record = controller
+        .add_task(
+            &format!("{server_url}/sample.bin"),
+            Some(dir_str),
+            Some("sample.bin"),
+            Some(2),
+            None,
+        )
+        .await
+        .expect("add_task should succeed");
+
+    let expected_dest = downloads_dir.join("sample.bin");
+    assert_eq!(
+        PathBuf::from(&record.destination_path),
+        expected_dest,
+        "Directory destination_path must join filename rather than targeting the directory itself"
+    );
+    let _ = controller.cancel_task(record.id, true).await;
+    assert!(
+        downloads_dir.is_dir(),
+        "Downloads directory must remain a directory"
+    );
+}
+
+#[tokio::test]
+async fn test_commit_staging_refuses_to_overwrite_directory() {
+    let temp_dir = TempDirGuard::new("commit_refuse_dir");
+    let target_dir = temp_dir.path.join("Downloads");
+    std::fs::create_dir_all(&target_dir).expect("create target dir");
+    std::fs::write(target_dir.join("existing.txt"), b"keep me").expect("write existing file");
+
+    let staging = temp_dir.path.join(".fetchtrek_temp_99.part");
+    std::fs::write(&staging, b"downloaded bytes").expect("write staging file");
+
+    let res = commit_staging_to_destination(&staging, &target_dir).await;
+    assert!(
+        res.is_err(),
+        "commit_staging_to_destination must refuse to overwrite an existing directory"
+    );
+    assert!(
+        target_dir.is_dir(),
+        "Target directory must remain a directory"
+    );
+    assert!(
+        target_dir.join("existing.txt").exists(),
+        "Existing files inside target directory must remain intact"
+    );
+    assert!(
+        !temp_dir.path.join("Downloads.fetchtrek_bak").exists(),
+        "No backup rename of directory should occur"
     );
 }

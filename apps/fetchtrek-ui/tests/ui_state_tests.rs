@@ -5,6 +5,7 @@ use fetchtrek_types::TaskState;
 use fetchtrek_ui::clipboard::{
     inspect_clipboard_for_url, read_clipboard_text, write_clipboard_text,
 };
+use fetchtrek_ui::config::resolve_destination_file_path;
 use fetchtrek_ui::store::TaskStore;
 use fetchtrek_ui::{MainWindow, TaskDisplayStatus, TaskRowData};
 use slint::{Model, VecModel};
@@ -154,4 +155,47 @@ fn test_clipboard_read_write_roundtrip() {
         let detected = inspect_clipboard_for_url();
         assert_eq!(detected.as_deref(), Some(sample_url));
     }
+}
+
+#[test]
+fn test_resolve_destination_file_path() {
+    let existing_dir = std::env::temp_dir();
+    let dir_str = existing_dir.to_string_lossy().to_string();
+    assert_eq!(
+        std::path::PathBuf::from(resolve_destination_file_path(&dir_str, "100Mb.dat", false)),
+        existing_dir.join("100Mb.dat"),
+        "Existing directory destination must join filename"
+    );
+
+    let new_dir = existing_dir.join("fetchtrek_nonexistent_folder_12345");
+    let new_dir_str = new_dir.to_string_lossy().to_string();
+    assert_eq!(
+        std::path::PathBuf::from(resolve_destination_file_path(
+            &new_dir_str,
+            "movie.mp4",
+            true
+        )),
+        new_dir.join("movie.mp4"),
+        "New directory with explicit filename must join filename"
+    );
+
+    let explicit_file = existing_dir.join("custom_name.bin");
+    let explicit_file_str = explicit_file.to_string_lossy().to_string();
+    assert_eq!(
+        std::path::PathBuf::from(resolve_destination_file_path(
+            &explicit_file_str,
+            "custom_name.bin",
+            true
+        )),
+        explicit_file,
+        "Full file path must not double-append filename"
+    );
+
+    let empty_resolved =
+        std::path::PathBuf::from(resolve_destination_file_path("", "100Mb.dat", false));
+    assert_eq!(
+        empty_resolved.file_name().and_then(|n| n.to_str()),
+        Some("100Mb.dat"),
+        "Empty destination must fall back to default downloads dir joined with filename"
+    );
 }
