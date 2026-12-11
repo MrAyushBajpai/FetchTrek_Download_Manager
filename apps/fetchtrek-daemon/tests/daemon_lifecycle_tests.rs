@@ -217,3 +217,190 @@ async fn test_daemon_graceful_shutdown() {
         .quick_check()
         .expect("quick_check failed on post-shutdown database");
 }
+
+async fn send_ipc_request(
+    client: &mut fetchtrek_ipc::IpcStream,
+    req: &IpcRequest,
+    corr: u32,
+) -> IpcResponse {
+    let frame = encode_request(req, corr).expect("encode request");
+    client.write_frame(&frame).await.expect("write frame");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let resp_frame = client.read_frame().await.expect("read frame");
+            if resp_frame.header.message_type == MessageType::Response.as_u8() {
+                let (resp, resp_corr) = decode_response(&resp_frame).expect("decode response");
+                if resp_corr == corr {
+                    return resp;
+                }
+            }
+        }
+    })
+    .await
+    .expect("IPC response timed out")
+}
+
+#[tokio::test]
+async fn test_ipc_cancel_remove_and_readd_does_not_resurrect_task() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let port = listener.local_addr().unwrap().port();
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        let payload = vec![0xCDu8; 4096];
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                Ok((mut socket, _)) = listener.accept() => {
+                    let body = payload.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.starts_with("HEAD ") {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = socket.write_all(hdr.as_bytes()).await;
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = socket.write_all(hdr.as_bytes()).await;
+                            let _ = socket.write_all(&body).await;
+                        }
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+
+    let temp_dir = TempDirGuard::new("ipc_remove_readd");
+    let unique_endpoint = endpoint_with_name(&format!(
+        "ft_daemon_test_remove_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    let config = DaemonConfig::new(&temp_dir.path).with_endpoint(&unique_endpoint);
+    let engine = DaemonEngine::start(config)
+        .await
+        .expect("DaemonEngine::start failed");
+
+    let mut client = IpcClient::connect(&unique_endpoint)
+        .await
+        .expect("IpcClient::connect failed");
+
+    let url = format!("http://127.0.0.1:{port}/archive.dat");
+    let downloads_dir = temp_dir.path.join("Downloads");
+    std::fs::create_dir_all(&downloads_dir).expect("create Downloads dir");
+
+    let first_id = match send_ipc_request(
+        &mut client,
+        &IpcRequest::AddTask {
+            url: url.clone(),
+            destination_path: Some(downloads_dir.to_string_lossy().to_string()),
+            filename: Some("archive.dat".to_string()),
+            connections: Some(1),
+            headers: None,
+            cookies: None,
+            user_agent: None,
+            referer: None,
+        },
+        1,
+    )
+    .await
+    {
+        IpcResponse::TaskCreated { task_id, .. } => task_id,
+        other => panic!("Expected TaskCreated, got {other:?}"),
+    };
+
+    // Wait briefly so task finishes or settles before user removes it
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let cancel_resp = send_ipc_request(
+        &mut client,
+        &IpcRequest::CancelTask {
+            task_id: first_id,
+            delete_file: false,
+        },
+        2,
+    )
+    .await;
+    assert_eq!(
+        cancel_resp,
+        IpcResponse::TaskCancelled { task_id: first_id }
+    );
+
+    match send_ipc_request(
+        &mut client,
+        &IpcRequest::ListTasks {
+            status_filter: None,
+        },
+        3,
+    )
+    .await
+    {
+        IpcResponse::TaskList { tasks } => {
+            assert!(
+                tasks.is_empty(),
+                "Removed task must be absent from TaskList immediately after CancelTask"
+            );
+        }
+        other => panic!("Expected TaskList, got {other:?}"),
+    }
+
+    let second_id = match send_ipc_request(
+        &mut client,
+        &IpcRequest::AddTask {
+            url,
+            destination_path: Some(downloads_dir.to_string_lossy().to_string()),
+            filename: Some("archive.dat".to_string()),
+            connections: Some(1),
+            headers: None,
+            cookies: None,
+            user_agent: None,
+            referer: None,
+        },
+        4,
+    )
+    .await
+    {
+        IpcResponse::TaskCreated { task_id, .. } => task_id,
+        other => panic!("Expected second TaskCreated, got {other:?}"),
+    };
+
+    match send_ipc_request(
+        &mut client,
+        &IpcRequest::ListTasks {
+            status_filter: None,
+        },
+        5,
+    )
+    .await
+    {
+        IpcResponse::TaskList { tasks } => {
+            assert_eq!(
+                tasks.len(),
+                1,
+                "Re-adding link after removal must list only the new task, not resurrect removed rows"
+            );
+            assert_eq!(tasks[0].id, second_id);
+            assert_ne!(tasks[0].status, TaskState::FatalError);
+        }
+        other => panic!("Expected TaskList, got {other:?}"),
+    }
+
+    let _ = stop_tx.send(());
+    engine.shutdown().await.expect("daemon shutdown failed");
+}

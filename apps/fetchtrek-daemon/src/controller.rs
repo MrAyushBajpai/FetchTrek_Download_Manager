@@ -1200,7 +1200,7 @@ impl TaskController {
                 .as_ref()
                 .map(|t| t.protocol.clone())
                 .unwrap_or_default();
-            db.update_task_status(task_id, TaskState::Cancelled)?;
+            db.delete_task(task_id)?;
             (path, status, proto)
         };
 

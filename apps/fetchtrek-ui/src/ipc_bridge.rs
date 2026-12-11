@@ -73,6 +73,7 @@ pub fn should_refresh_on_response(resp: &IpcResponse) -> bool {
         resp,
         IpcResponse::TaskCreated { .. }
             | IpcResponse::TaskUpdated { .. }
+            | IpcResponse::TaskCancelled { .. }
             | IpcResponse::Error { .. }
     )
 }

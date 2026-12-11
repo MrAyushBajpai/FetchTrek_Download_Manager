@@ -7,7 +7,7 @@ use fetchtrek_daemon::{
     commit_staging_to_destination, is_windows_reserved_device_name, task_staging_path,
     validate_destination_path, validate_download_url, validate_filename, TaskController,
 };
-use fetchtrek_persistence::Database;
+use fetchtrek_persistence::{Database, NewTask, TaskSegmentRecord};
 use fetchtrek_protocols::HttpTransport;
 use fetchtrek_storage::{PositionalStorage, SlabPool};
 use fetchtrek_types::TaskState;
@@ -407,12 +407,22 @@ async fn test_cancel_joins_workers_before_cleanup() {
         "Staging file must be cleaned up on cancel"
     );
 
-    // 3. Verify task status is Cancelled in database
-    let db_status = {
+    // 3. Verify task and cascaded segments are cleanly removed from database
+    {
         let db = controller.database.lock().unwrap();
-        db.get_task_by_id(task_id).unwrap().unwrap().status
-    };
-    assert_eq!(db_status, TaskState::Cancelled);
+        assert!(
+            db.get_task_by_id(task_id).unwrap().is_none(),
+            "Cancelled task must be removed from tasks table"
+        );
+        assert!(
+            db.get_segments(task_id).unwrap().is_empty(),
+            "Cancelled task segments must be cascade-deleted"
+        );
+        assert!(
+            db.list_tasks(None).unwrap().is_empty(),
+            "Cancelled task must not reappear in ListTasks"
+        );
+    }
 
     // 4. Ensure no lingering worker writes recreate the staging file
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -483,4 +493,285 @@ async fn test_commit_staging_refuses_to_overwrite_directory() {
         !temp_dir.path.join("Downloads.fetchtrek_bak").exists(),
         "No backup rename of directory should occur"
     );
+}
+
+#[tokio::test]
+async fn test_remove_completed_task_does_not_reappear_on_readd() {
+    let (server_url, _stop) = start_slow_mock_server().await;
+    let temp_dir = TempDirGuard::new("remove_completed");
+    let downloads_dir = temp_dir.path.join("Downloads");
+    std::fs::create_dir_all(&downloads_dir).expect("create Downloads dir");
+
+    let file_path = downloads_dir.join("sample.bin");
+    std::fs::write(&file_path, b"completed payload").expect("write completed file");
+
+    let controller = create_test_controller(&temp_dir, 4);
+    let url = format!("{server_url}/sample.bin");
+
+    let completed_id = {
+        let db = controller.database.lock().unwrap();
+        let new_task = NewTask::new(
+            "uuid-completed-1",
+            &url,
+            file_path.to_str().unwrap(),
+            "sample.bin",
+            "https",
+            17,
+        );
+        let id = db.create_task(&new_task).unwrap();
+        db.update_task_status(id, TaskState::Completed).unwrap();
+        id
+    };
+
+    // UI Remove sends cancel_task(id, false): deletes DB record, preserves completed file.
+    controller
+        .cancel_task(completed_id, false)
+        .await
+        .expect("remove completed task should succeed");
+
+    assert!(
+        file_path.exists(),
+        "Completed file must remain on disk when delete_file is false"
+    );
+    {
+        let db = controller.database.lock().unwrap();
+        assert!(db.list_tasks(None).unwrap().is_empty());
+    }
+
+    // Re-adding the same URL must only list the new task, not resurrect removed tasks as Failed.
+    let readded = controller
+        .add_task(
+            &url,
+            Some(downloads_dir.to_str().unwrap()),
+            Some("sample.bin"),
+            Some(2),
+            None,
+        )
+        .await
+        .expect("re-add task should succeed");
+
+    let tasks = {
+        let db = controller.database.lock().unwrap();
+        db.list_tasks(None).unwrap()
+    };
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].id, readded.id);
+    assert_ne!(tasks[0].status, TaskState::FatalError);
+
+    let _ = controller.cancel_task(readded.id, true).await;
+    assert!(
+        db_is_empty(&controller),
+        "Removing active task must leave database empty"
+    );
+}
+
+fn db_is_empty(controller: &TaskController) -> bool {
+    let db = controller.database.lock().unwrap();
+    db.list_tasks(None).unwrap().is_empty()
+}
+
+#[tokio::test]
+async fn test_cancel_task_clean_removal_across_states() {
+    let temp_dir = TempDirGuard::new("cancel_states");
+    let controller = create_test_controller(&temp_dir, 4);
+    let sentinel = b"PREEXISTING_USER_FILE_DO_NOT_DELETE";
+
+    let cases = [
+        (TaskState::Queued, "http", "queued.bin"),
+        (TaskState::Paused, "http", "paused.bin"),
+        (TaskState::FatalError, "http", "failed.bin"),
+        (TaskState::Paused, "hls", "stream.mp4"),
+    ];
+
+    for (idx, (state, protocol, filename)) in cases.into_iter().enumerate() {
+        let dest_path = temp_dir.path.join(filename);
+        std::fs::write(&dest_path, sentinel).expect("write preexisting sentinel file");
+
+        let task_id = {
+            let db = controller.database.lock().unwrap();
+            let mut new_task = NewTask::new(
+                format!("uuid-state-{idx}"),
+                format!("https://example.com/{filename}"),
+                dest_path.to_str().unwrap(),
+                filename,
+                protocol,
+                4096,
+            );
+            new_task.status = state;
+            let id = db.create_task(&new_task).unwrap();
+            db.save_headers(id, &[("X-Test", "value")]).unwrap();
+            db.save_segments(id, &[TaskSegmentRecord::new(id, 0, 0, 4095, 1024, 0)])
+                .unwrap();
+            id
+        };
+
+        let staging_file = task_staging_path(&dest_path, task_id);
+        std::fs::write(&staging_file, b"partial").expect("write staging file");
+
+        let parts_dir = PathBuf::from(format!(
+            "{}.fetchtrek_parts_{task_id}",
+            dest_path.to_string_lossy()
+        ));
+        if protocol == "hls" {
+            std::fs::create_dir_all(&parts_dir).expect("create parts dir");
+            std::fs::write(parts_dir.join("seg0.ts"), b"ts").expect("write hls segment");
+        }
+
+        controller
+            .cancel_task(task_id, true)
+            .await
+            .unwrap_or_else(|e| panic!("cancel_task failed for state {state:?}: {e}"));
+
+        {
+            let db = controller.database.lock().unwrap();
+            assert!(
+                db.get_task_by_id(task_id).unwrap().is_none(),
+                "task in state {state:?} must be deleted from DB"
+            );
+            assert!(
+                db.get_segments(task_id).unwrap().is_empty(),
+                "segments for state {state:?} must be deleted"
+            );
+            assert!(
+                db.get_headers(task_id).unwrap().is_empty(),
+                "headers for state {state:?} must be deleted"
+            );
+        }
+        assert!(
+            !staging_file.exists(),
+            "staging file for state {state:?} must be deleted"
+        );
+        if protocol == "hls" {
+            assert!(
+                !parts_dir.exists(),
+                "HLS parts dir must be deleted on cancel"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&dest_path).expect("read preexisting file"),
+            sentinel,
+            "preexisting file for non-completed state {state:?} must stay intact"
+        );
+    }
+
+    assert!(db_is_empty(&controller));
+    controller
+        .cancel_task(999_999, true)
+        .await
+        .expect("cancelling missing task ID must be idempotent");
+}
+
+#[tokio::test]
+async fn test_cancel_completed_task_with_delete_file_removes_file_and_record() {
+    let temp_dir = TempDirGuard::new("cancel_completed_delete");
+    let controller = create_test_controller(&temp_dir, 4);
+    let dest_path = temp_dir.path.join("completed_delete.bin");
+    std::fs::write(&dest_path, b"done").expect("write completed file");
+
+    let task_id = {
+        let db = controller.database.lock().unwrap();
+        let new_task = NewTask::new(
+            "uuid-completed-del",
+            "https://example.com/completed_delete.bin",
+            dest_path.to_str().unwrap(),
+            "completed_delete.bin",
+            "https",
+            4,
+        );
+        let id = db.create_task(&new_task).unwrap();
+        db.update_task_status(id, TaskState::Completed).unwrap();
+        id
+    };
+
+    controller
+        .cancel_task(task_id, true)
+        .await
+        .expect("cancel completed task with delete_file=true should succeed");
+
+    assert!(
+        !dest_path.exists(),
+        "Completed file must be removed when delete_file is true"
+    );
+    assert!(db_is_empty(&controller));
+}
+
+#[tokio::test]
+async fn test_clean_failure_removes_staging_and_advances_queued_task() {
+    let (fail_url, _stop_fail) = start_failing_mock_server().await;
+    let (slow_url, _stop_slow) = start_slow_mock_server().await;
+    let temp_dir = TempDirGuard::new("failure_queue");
+    let controller = create_test_controller(&temp_dir, 1);
+
+    let fail_dest = temp_dir.path.join("fail_first.bin");
+    let next_dest = temp_dir.path.join("queued_next.bin");
+
+    let fail_task = controller
+        .add_task(
+            &format!("{fail_url}/fail_first.bin"),
+            Some(fail_dest.to_str().unwrap()),
+            Some("fail_first.bin"),
+            Some(2),
+            None,
+        )
+        .await
+        .expect("add failing task");
+
+    let queued_task = controller
+        .add_task(
+            &format!("{slow_url}/queued_next.bin"),
+            Some(next_dest.to_str().unwrap()),
+            Some("queued_next.bin"),
+            Some(2),
+            None,
+        )
+        .await
+        .expect("add queued task");
+
+    let fail_staging = task_staging_path(&fail_dest, fail_task.id);
+    let start_wait = std::time::Instant::now();
+    loop {
+        let fail_status = {
+            let db = controller.database.lock().unwrap();
+            db.get_task_by_id(fail_task.id).unwrap().unwrap().status
+        };
+        let next_active = controller
+            .active_sessions
+            .read()
+            .await
+            .contains_key(&queued_task.id);
+        let fail_active = controller
+            .active_sessions
+            .read()
+            .await
+            .contains_key(&fail_task.id);
+
+        if fail_status == TaskState::FatalError && !fail_active && next_active {
+            break;
+        }
+        if start_wait.elapsed() > Duration::from_secs(3) {
+            panic!(
+                "Expected failing task to transition cleanly and start queued task; fail_status={fail_status:?}, fail_active={fail_active}, next_active={next_active}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(
+        !fail_staging.exists(),
+        "Staging file of failed task must be cleaned up"
+    );
+    assert!(
+        !fail_dest.exists(),
+        "Failed task must not create destination"
+    );
+
+    controller
+        .cancel_task(fail_task.id, false)
+        .await
+        .expect("remove failed task");
+    controller
+        .cancel_task(queued_task.id, true)
+        .await
+        .expect("cleanup queued task");
+    assert!(db_is_empty(&controller));
 }

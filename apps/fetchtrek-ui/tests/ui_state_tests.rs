@@ -360,6 +360,9 @@ fn test_should_refresh_on_response() {
         task_id: 42,
         status: TaskState::Paused,
     }));
+    assert!(should_refresh_on_response(&IpcResponse::TaskCancelled {
+        task_id: 42,
+    }));
     assert!(should_refresh_on_response(&IpcResponse::Error {
         code: 500,
         message: "probe failed".to_string(),
@@ -403,4 +406,63 @@ fn test_sync_tasks_drops_stale_ids_and_adopts_daemon_id() {
     assert_eq!(model.row_count(), 1);
     assert_eq!(model.row_data(0).unwrap().id.as_str(), "42");
     assert_eq!(store.selected_task_id, Some(42));
+}
+
+#[test]
+fn test_remove_task_and_post_cancel_sync_drops_stale_telemetry_and_failed_tasks() {
+    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
+        Ok(Ok(w)) => w,
+        Ok(Err(e)) => {
+            eprintln!("Skipping UI window test in headless environment without display: {e}");
+            return;
+        }
+        Err(_) => {
+            eprintln!("Skipping UI window test: backend platform initialization panicked");
+            return;
+        }
+    };
+    let model = Rc::new(VecModel::<TaskRowData>::default());
+    let mut store = TaskStore::new(model.clone());
+
+    let summaries = make_test_summaries();
+    let failed_only = vec![summaries[3].clone()];
+    store.set_initial_tasks(vec![summaries[0].clone(), summaries[3].clone()], &window);
+    assert_eq!(window.get_count_all(), 2);
+    assert_eq!(window.get_count_failed(), 1);
+
+    // User removes active task #1 optimistically, then an in-flight telemetry event arrives for #1
+    store.remove_task(1, &window);
+    assert_eq!(window.get_count_all(), 1);
+
+    let in_flight_snapshot = TelemetrySnapshot {
+        timestamp_ms: 500,
+        global_download_speed_bps: 1024,
+        global_upload_speed_bps: 0,
+        active_task_count: 1,
+        tasks: vec![TaskProgress {
+            task_id: 1,
+            downloaded_bytes: 100,
+            total_bytes: 1000,
+            speed_bps: 1024,
+            active_connections: 4,
+            status: TaskState::Transferring,
+        }],
+    };
+    store.apply_telemetry(&in_flight_snapshot, &window);
+    assert_eq!(window.get_count_all(), 2);
+
+    // Post-TaskCancelled ListTasks reconciliation drops phantom #1 cleanly
+    store.sync_tasks(failed_only, &window);
+    assert_eq!(model.row_count(), 1);
+    assert_eq!(model.row_data(0).unwrap().id.as_str(), "4");
+    assert_eq!(window.get_count_all(), 1);
+    assert_eq!(window.get_count_failed(), 1);
+
+    // Removing the remaining failed task clears counts and inspector selection
+    store.remove_task(4, &window);
+    store.sync_tasks(vec![], &window);
+    assert_eq!(model.row_count(), 0);
+    assert_eq!(window.get_count_all(), 0);
+    assert_eq!(window.get_count_failed(), 0);
+    assert!(!window.get_inspector_details().has_selection);
 }
