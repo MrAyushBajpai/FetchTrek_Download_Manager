@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ pub fn start_media_stream_download(
     cancel_rx: watch::Receiver<bool>,
     downloaded_bytes: Arc<AtomicU64>,
     speed_bps: Arc<AtomicU64>,
-    active_connections: Arc<AtomicU16>,
+    active_connections: Arc<AtomicUsize>,
 ) -> JoinHandle<Result<(), DaemonError>> {
     let controller_clone = Arc::clone(controller);
 
@@ -236,12 +236,11 @@ pub fn start_media_stream_download(
         }
 
         if let Err(e) = run_result {
+            let msg = format!("Media ingestion failed: {e}");
             if let Ok(db) = controller_clone.database.lock() {
-                let _ = db.update_task_status(task_id, TaskState::FatalError);
+                let _ = db.update_task_failure(task_id, TaskState::FatalError, &msg);
             }
-            return Err(DaemonError::Internal(format!(
-                "Media ingestion failed: {e}"
-            )));
+            return Err(DaemonError::Internal(msg));
         }
 
         // 9. Container Assembly

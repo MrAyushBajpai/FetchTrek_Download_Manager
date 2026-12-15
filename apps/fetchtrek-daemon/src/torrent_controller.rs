@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -103,7 +103,7 @@ pub fn start_torrent_download(
     cancel_rx: watch::Receiver<bool>,
     downloaded_bytes: Arc<AtomicU64>,
     speed_bps: Arc<AtomicU64>,
-    active_connections: Arc<AtomicU16>,
+    active_connections: Arc<AtomicUsize>,
 ) -> JoinHandle<Result<(), DaemonError>> {
     let controller_clone = Arc::clone(controller);
 

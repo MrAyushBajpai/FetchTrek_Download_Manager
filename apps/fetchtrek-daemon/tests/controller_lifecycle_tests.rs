@@ -245,17 +245,19 @@ async fn test_monotonic_progress_clamped() {
     let bytes_received = Arc::new(std::sync::atomic::AtomicU64::new(60_000));
     let bytes_committed = Arc::clone(&downloaded_bytes);
     let speed_bps = Arc::new(std::sync::atomic::AtomicU64::new(1024));
-    let active_connections = Arc::new(std::sync::atomic::AtomicU16::new(1));
+    let active_connections = Arc::new(std::sync::atomic::AtomicUsize::new(1));
 
     let session = fetchtrek_daemon::ActiveTaskSession {
         task_id: 1,
         uuid: "uuid-test-clamp".to_string(),
+        total_bytes: Arc::new(std::sync::atomic::AtomicU64::new(100_000)),
         cancel_tx,
         downloaded_bytes,
         bytes_received,
         bytes_committed: Arc::clone(&bytes_committed),
         speed_bps,
         active_connections,
+        segment_cursors: Arc::new(std::sync::RwLock::new(Vec::new())),
         context: Arc::new(fetchtrek_core::SessionContext::default()),
         join_handle: None,
     };
@@ -295,12 +297,14 @@ async fn test_monotonic_progress_clamped() {
         let s = fetchtrek_daemon::ActiveTaskSession {
             task_id: 1,
             uuid: "uuid-clamp-telemetry".to_string(),
+            total_bytes: Arc::new(std::sync::atomic::AtomicU64::new(50_000)),
             cancel_tx: tx,
             downloaded_bytes: Arc::new(std::sync::atomic::AtomicU64::new(80_000)),
             bytes_received: Arc::new(std::sync::atomic::AtomicU64::new(90_000)),
             bytes_committed: Arc::new(std::sync::atomic::AtomicU64::new(80_000)),
             speed_bps: Arc::new(std::sync::atomic::AtomicU64::new(500)),
-            active_connections: Arc::new(std::sync::atomic::AtomicU16::new(1)),
+            active_connections: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            segment_cursors: Arc::new(std::sync::RwLock::new(Vec::new())),
             context: Arc::new(fetchtrek_core::SessionContext::default()),
             join_handle: None,
         };

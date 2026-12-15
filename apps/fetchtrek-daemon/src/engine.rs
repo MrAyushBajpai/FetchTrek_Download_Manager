@@ -5,8 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fetchtrek_core::{BandwidthLimiter, NetworkTransport, SessionContext};
 use fetchtrek_ipc::{
     decode_request, default_endpoint, encode_response, encode_telemetry, read_frame, write_frame,
-    IpcFrame, IpcRequest, IpcResponse, IpcServer, IpcStream, TaskSummary, TelemetryBroadcaster,
-    OP_PING, TELEMETRY_INTERVAL_MS,
+    IpcFrame, IpcRequest, IpcResponse, IpcServer, IpcStream, SegmentProgress, TaskSummary,
+    TelemetryBroadcaster, OP_PING, TELEMETRY_INTERVAL_MS,
 };
 use fetchtrek_persistence::{
     default_vault, CredentialVault, Database, PersistenceError, TaskRecord,
@@ -17,7 +17,7 @@ use fetchtrek_types::TaskState;
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 
-use crate::controller::TaskController;
+use crate::controller::{segments_to_progress, TaskController};
 use crate::error::DaemonError;
 
 #[derive(Debug, Clone)]
@@ -97,7 +97,8 @@ impl DaemonEngine {
             None => BandwidthLimiter::unlimited(),
         };
         let transport: Arc<dyn NetworkTransport> = Arc::new(HttpTransport::new());
-        let vault: Arc<dyn CredentialVault> = Arc::from(default_vault(None));
+        let vault_db = Database::open(config.data_dir.join("vault.db")).ok();
+        let vault: Arc<dyn CredentialVault> = Arc::from(default_vault(vault_db));
 
         // 5. Shared DB & Task Controller
         let db_arc = Arc::new(std::sync::Mutex::new(db));
@@ -110,6 +111,7 @@ impl DaemonEngine {
             config.max_active_tasks,
             config.data_dir.clone(),
         ));
+        controller.set_vault(Arc::clone(&vault));
 
         // 6. Bind IPC Server to configured endpoint
         let endpoint = config.ipc_endpoint.clone().unwrap_or_else(default_endpoint);
@@ -440,19 +442,24 @@ async fn dispatch_ipc_frame(engine: &DaemonEngine, frame: &IpcFrame) -> IpcFrame
         },
         Ok((IpcRequest::ListTasks { status_filter }, corr)) => {
             let res = engine
-                .database
-                .lock()
-                .map_err(|e| format!("Lock poisoned: {}", e))
-                .and_then(|db| db.list_tasks(status_filter).map_err(|e| e.to_string()));
+                .controller
+                .run_db(move |db| {
+                    let tasks = db.list_tasks(status_filter)?;
+                    let mut summaries = Vec::with_capacity(tasks.len());
+                    for t in tasks {
+                        let segs = db.get_segments(t.id).unwrap_or_default();
+                        let progress_segs = segments_to_progress(t.total_bytes, &segs);
+                        summaries.push(task_record_to_summary(t, progress_segs));
+                    }
+                    Ok(summaries)
+                })
+                .await;
             match res {
-                Ok(tasks) => {
-                    let summaries = tasks.into_iter().map(task_record_to_summary).collect();
-                    (IpcResponse::TaskList { tasks: summaries }, corr)
-                }
+                Ok(summaries) => (IpcResponse::TaskList { tasks: summaries }, corr),
                 Err(e) => (
                     IpcResponse::Error {
                         code: 500,
-                        message: e,
+                        message: e.to_string(),
                     },
                     corr,
                 ),
@@ -460,17 +467,18 @@ async fn dispatch_ipc_frame(engine: &DaemonEngine, frame: &IpcFrame) -> IpcFrame
         }
         Ok((IpcRequest::QueryTask { task_id }, corr)) => {
             let res = engine
-                .database
-                .lock()
-                .map_err(|e| format!("Lock poisoned: {}", e))
-                .and_then(|db| db.get_task_by_id(task_id).map_err(|e| e.to_string()));
+                .controller
+                .run_db(move |db| match db.get_task_by_id(task_id)? {
+                    Some(t) => {
+                        let segs = db.get_segments(t.id).unwrap_or_default();
+                        let progress_segs = segments_to_progress(t.total_bytes, &segs);
+                        Ok(Some(task_record_to_summary(t, progress_segs)))
+                    }
+                    None => Ok(None),
+                })
+                .await;
             match res {
-                Ok(Some(task)) => (
-                    IpcResponse::TaskDetail {
-                        task: task_record_to_summary(task),
-                    },
-                    corr,
-                ),
+                Ok(Some(summary)) => (IpcResponse::TaskDetail { task: summary }, corr),
                 Ok(None) => (
                     IpcResponse::Error {
                         code: 404,
@@ -481,7 +489,7 @@ async fn dispatch_ipc_frame(engine: &DaemonEngine, frame: &IpcFrame) -> IpcFrame
                 Err(e) => (
                     IpcResponse::Error {
                         code: 500,
-                        message: e,
+                        message: e.to_string(),
                     },
                     corr,
                 ),
@@ -490,6 +498,24 @@ async fn dispatch_ipc_frame(engine: &DaemonEngine, frame: &IpcFrame) -> IpcFrame
         Ok((IpcRequest::SetSpeedLimit { bytes_per_sec }, corr)) => {
             engine.limiter.set_rate_limit(bytes_per_sec);
             (IpcResponse::SpeedLimitUpdated { bytes_per_sec }, corr)
+        }
+        Ok((
+            IpcRequest::UpdateConfig {
+                max_active_tasks,
+                cursor_rewind_kb,
+                sparse_preallocation,
+                global_speed_limit_bps,
+            },
+            corr,
+        )) => {
+            engine.limiter.set_rate_limit(global_speed_limit_bps);
+            engine.controller.apply_runtime_config(
+                max_active_tasks,
+                cursor_rewind_kb,
+                sparse_preallocation,
+            );
+            engine.controller.check_and_start_next_queued().await;
+            (IpcResponse::ConfigUpdated, corr)
         }
         Err(_) if frame.header.message_id == OP_PING => (IpcResponse::Pong, correlation_id),
         Err(e) => (
@@ -510,7 +536,7 @@ async fn dispatch_ipc_frame(engine: &DaemonEngine, frame: &IpcFrame) -> IpcFrame
     })
 }
 
-fn task_record_to_summary(t: TaskRecord) -> TaskSummary {
+fn task_record_to_summary(t: TaskRecord, segments: Vec<SegmentProgress>) -> TaskSummary {
     let progress_percent = if t.total_bytes > 0 {
         ((t.downloaded_bytes as f64 / t.total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
     } else {
@@ -528,5 +554,7 @@ fn task_record_to_summary(t: TaskRecord) -> TaskSummary {
         speed_bps: 0,
         progress_percent,
         protocol: t.protocol,
+        last_error: t.last_error,
+        segments,
     }
 }

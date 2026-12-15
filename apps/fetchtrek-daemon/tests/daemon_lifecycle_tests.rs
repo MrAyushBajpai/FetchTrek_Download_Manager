@@ -454,3 +454,406 @@ async fn test_daemon_ipc_set_speed_limit_updates_limiter() {
 
     engine.shutdown().await.expect("daemon shutdown failed");
 }
+
+#[tokio::test]
+async fn test_daemon_ipc_update_config_wires_runtime_settings() {
+    use std::sync::atomic::Ordering;
+
+    let temp_dir = TempDirGuard::new("ipc_update_config");
+    let unique_endpoint = endpoint_with_name(&format!(
+        "ft_daemon_test_cfg_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    let config = DaemonConfig::new(&temp_dir.path).with_endpoint(&unique_endpoint);
+    let engine = DaemonEngine::start(config)
+        .await
+        .expect("DaemonEngine::start failed");
+    let mut client = IpcClient::connect(&unique_endpoint)
+        .await
+        .expect("IpcClient::connect failed");
+
+    let resp = send_ipc_request(
+        &mut client,
+        &IpcRequest::UpdateConfig {
+            max_active_tasks: 9,
+            cursor_rewind_kb: 128,
+            sparse_preallocation: false,
+            global_speed_limit_bps: 3 * 1024 * 1024,
+        },
+        21,
+    )
+    .await;
+    assert_eq!(resp, IpcResponse::ConfigUpdated);
+    assert_eq!(
+        engine
+            .controller
+            .max_concurrent_tasks
+            .load(Ordering::Acquire),
+        9
+    );
+    assert_eq!(
+        engine
+            .controller
+            .cursor_rewind_bytes
+            .load(Ordering::Acquire),
+        128 * 1024
+    );
+    assert!(!engine
+        .controller
+        .sparse_preallocation
+        .load(Ordering::Acquire));
+    assert_eq!(engine.limiter.current_rate_limit(), 3 * 1024 * 1024);
+
+    engine.shutdown().await.expect("daemon shutdown failed");
+}
+
+#[tokio::test]
+async fn test_single_stream_fallback_for_unknown_length_and_non_range_servers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp_dir = TempDirGuard::new("single_stream_fallback");
+    let unique_endpoint = endpoint_with_name(&format!(
+        "ft_daemon_test_fallback_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    let payload = vec![0xABu8; 70_000];
+    let payload_srv = payload.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local http server");
+    let port = listener.local_addr().unwrap().port();
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    if let Ok((mut sock, _)) = accepted {
+                        let body = payload_srv.clone();
+                        tokio::spawn(async move {
+                            let mut req_buf = [0u8; 2048];
+                            let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                            let req = String::from_utf8_lossy(&req_buf[..n]);
+                            let is_head = req.starts_with("HEAD ");
+                            if req.contains("/unknown-len") {
+                                if is_head {
+                                    // Unknown Content-Length and no Accept-Ranges header
+                                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await;
+                                } else {
+                                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
+                                    let hdr = format!("{:X}\r\n", body.len());
+                                    let _ = sock.write_all(hdr.as_bytes()).await;
+                                    let _ = sock.write_all(&body).await;
+                                    let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                                }
+                            } else if is_head {
+                                let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n", body.len());
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                            } else {
+                                let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n", body.len());
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&body).await;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    let config = DaemonConfig::new(&temp_dir.path).with_endpoint(&unique_endpoint);
+    let engine = DaemonEngine::start(config)
+        .await
+        .expect("DaemonEngine::start failed");
+    let mut client = IpcClient::connect(&unique_endpoint)
+        .await
+        .expect("IpcClient::connect failed");
+
+    let downloads_dir = temp_dir.path.join("Downloads");
+    std::fs::create_dir_all(&downloads_dir).unwrap();
+
+    for (idx, path_seg, fname) in [
+        (1, "unknown-len", "chunked_export.bin"),
+        (2, "no-ranges", "single_stream.bin"),
+    ] {
+        let url = format!("http://127.0.0.1:{port}/{path_seg}");
+        let resp = send_ipc_request(
+            &mut client,
+            &IpcRequest::AddTask {
+                url,
+                destination_path: Some(downloads_dir.to_string_lossy().to_string()),
+                filename: Some(fname.to_string()),
+                connections: Some(4),
+                headers: None,
+                cookies: None,
+                user_agent: None,
+                referer: None,
+            },
+            idx,
+        )
+        .await;
+        assert!(matches!(resp, IpcResponse::TaskCreated { .. }));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let IpcResponse::TaskList { tasks } = send_ipc_request(
+            &mut client,
+            &IpcRequest::ListTasks {
+                status_filter: None,
+            },
+            99,
+        )
+        .await
+        {
+            if tasks.len() == 2 && tasks.iter().all(|t| t.status == TaskState::Completed) {
+                assert_eq!(tasks[0].total_bytes, payload.len() as u64);
+                assert_eq!(tasks[1].total_bytes, payload.len() as u64);
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Single-stream fallback tasks did not complete in time"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(
+        std::fs::read(downloads_dir.join("chunked_export.bin")).unwrap(),
+        payload
+    );
+    assert_eq!(
+        std::fs::read(downloads_dir.join("single_stream.bin")).unwrap(),
+        payload
+    );
+
+    let _ = stop_tx.send(());
+    engine.shutdown().await.expect("daemon shutdown failed");
+}
+
+#[tokio::test]
+async fn test_auth_session_persistence_and_failure_reason() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp_dir = TempDirGuard::new("auth_persist_and_err");
+    let unique_endpoint = endpoint_with_name(&format!(
+        "ft_daemon_test_auth_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    let observed_headers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_srv = Arc::clone(&observed_headers);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind auth mock server");
+    let port = listener.local_addr().unwrap().port();
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    if let Ok((mut sock, _)) = accepted {
+                        let log = Arc::clone(&observed_srv);
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            let n = sock.read(&mut buf).await.unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                            log.lock().unwrap().push(req.clone());
+                            if req.contains("/fail-on-get") {
+                                if req.starts_with("HEAD ") {
+                                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n").await;
+                                } else {
+                                    let _ = sock.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n").await;
+                                }
+                            } else if req.starts_with("HEAD ") {
+                                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n").await;
+                            } else {
+                                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n0123456789ABCDEF").await;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    let config = DaemonConfig::new(&temp_dir.path).with_endpoint(&unique_endpoint);
+    let engine = DaemonEngine::start(config)
+        .await
+        .expect("DaemonEngine::start failed");
+    let mut client = IpcClient::connect(&unique_endpoint)
+        .await
+        .expect("IpcClient::connect failed");
+
+    let downloads_dir = temp_dir.path.join("Downloads");
+    std::fs::create_dir_all(&downloads_dir).unwrap();
+
+    // Verify failure message is persisted and exposed on TaskSummary
+    let fail_id = match send_ipc_request(
+        &mut client,
+        &IpcRequest::AddTask {
+            url: format!("http://127.0.0.1:{port}/fail-on-get"),
+            destination_path: Some(downloads_dir.to_string_lossy().to_string()),
+            filename: Some("denied.bin".to_string()),
+            connections: Some(1),
+            headers: None,
+            cookies: None,
+            user_agent: None,
+            referer: None,
+        },
+        1,
+    )
+    .await
+    {
+        IpcResponse::TaskCreated { task_id, .. } => task_id,
+        other => panic!("Expected TaskCreated, got {other:?}"),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let IpcResponse::TaskDetail { task } =
+            send_ipc_request(&mut client, &IpcRequest::QueryTask { task_id: fail_id }, 2).await
+        {
+            if task.status == TaskState::Failed {
+                assert!(
+                    task.last_error
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Access denied")
+                        || !task.last_error.as_deref().unwrap_or("").is_empty(),
+                    "Failed task must capture diagnostic last_error: {:?}",
+                    task.last_error
+                );
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "Failed task did not settle");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Verify cookies/headers survive in-memory cache eviction (daemon restart scenario)
+    let auth_id = match send_ipc_request(
+        &mut client,
+        &IpcRequest::AddTask {
+            url: format!("http://127.0.0.1:{port}/auth-file"),
+            destination_path: Some(downloads_dir.to_string_lossy().to_string()),
+            filename: Some("secret.bin".to_string()),
+            connections: Some(1),
+            headers: Some(vec![("X-Custom-Token".to_string(), "tok-42".to_string())]),
+            cookies: Some("session=abc123xyz".to_string()),
+            user_agent: Some("FetchTrekTest/2.0".to_string()),
+            referer: Some("https://portal.example/".to_string()),
+        },
+        3,
+    )
+    .await
+    {
+        IpcResponse::TaskCreated { task_id, .. } => task_id,
+        other => panic!("Expected TaskCreated, got {other:?}"),
+    };
+
+    // Wait for initial completion then evict in-memory task_contexts & re-start task cleanly
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let IpcResponse::TaskDetail { task } =
+            send_ipc_request(&mut client, &IpcRequest::QueryTask { task_id: auth_id }, 4).await
+        {
+            if task.status == TaskState::Completed {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline2);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    observed_headers.lock().unwrap().clear();
+    engine.controller.task_contexts.write().await.clear();
+    engine
+        .database
+        .lock()
+        .unwrap()
+        .update_task_status(auth_id, TaskState::Paused)
+        .unwrap();
+    engine
+        .controller
+        .start_task(auth_id)
+        .await
+        .expect("resume after cache eviction");
+
+    let deadline3 = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let IpcResponse::TaskDetail { task } =
+            send_ipc_request(&mut client, &IpcRequest::QueryTask { task_id: auth_id }, 5).await
+        {
+            if task.status == TaskState::Completed {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline3);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let captured = observed_headers.lock().unwrap().join("\n---\n");
+    assert!(
+        captured.contains("session=abc123xyz"),
+        "Vault cookie missing after context cache eviction: {captured}"
+    );
+    assert!(
+        captured.contains("FetchTrekTest/2.0"),
+        "Persisted User-Agent missing: {captured}"
+    );
+    assert!(
+        captured.contains("https://portal.example/"),
+        "Persisted Referer missing: {captured}"
+    );
+    assert!(
+        captured.contains("x-custom-token: tok-42") || captured.contains("X-Custom-Token: tok-42"),
+        "Persisted custom header missing: {captured}"
+    );
+
+    // Cancelling deletes vaulted secret cleanly
+    let cred_key = engine
+        .database
+        .lock()
+        .unwrap()
+        .get_task_by_id(auth_id)
+        .unwrap()
+        .unwrap()
+        .vault_cred_id
+        .expect("vault_cred_id present");
+    let _ = send_ipc_request(
+        &mut client,
+        &IpcRequest::CancelTask {
+            task_id: auth_id,
+            delete_file: true,
+        },
+        6,
+    )
+    .await;
+    assert!(
+        engine.vault.retrieve_secret(&cred_key).unwrap().is_none(),
+        "CancelTask must purge vaulted session secret"
+    );
+
+    let _ = stop_tx.send(());
+    engine.shutdown().await.expect("daemon shutdown failed");
+}

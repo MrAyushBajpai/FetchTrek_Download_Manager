@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, AtomicU64};
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -335,7 +335,7 @@ async fn test_torrent_session_mock_swarm_e2e() {
 
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
     let speed_bps = Arc::new(AtomicU64::new(0));
-    let active_connections = Arc::new(AtomicU16::new(0));
+    let active_connections = Arc::new(AtomicUsize::new(0));
     let (_cancel_tx, cancel_rx) = watch::channel(false);
 
     let session_handle = start_torrent_download(
@@ -502,7 +502,7 @@ async fn test_torrent_session_pause_and_resume() {
 
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
     let speed_bps = Arc::new(AtomicU64::new(0));
-    let active_connections = Arc::new(AtomicU16::new(0));
+    let active_connections = Arc::new(AtomicUsize::new(0));
     let (cancel_tx, cancel_rx) = watch::channel(false);
 
     let session_handle = start_torrent_download(
@@ -754,7 +754,7 @@ async fn test_torrent_session_corrupt_block_recovery() {
 
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
     let speed_bps = Arc::new(AtomicU64::new(0));
-    let active_connections = Arc::new(AtomicU16::new(0));
+    let active_connections = Arc::new(AtomicUsize::new(0));
     let (_cancel_tx, cancel_rx) = watch::channel(false);
 
     let session_handle = start_torrent_download(
@@ -845,7 +845,7 @@ async fn test_torrent_session_cancellation_latency() {
 
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
     let speed_bps = Arc::new(AtomicU64::new(0));
-    let active_connections = Arc::new(AtomicU16::new(0));
+    let active_connections = Arc::new(AtomicUsize::new(0));
     let (cancel_tx, cancel_rx) = watch::channel(false);
 
     let session_handle = start_torrent_download(

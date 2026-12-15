@@ -1,35 +1,40 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fetchtrek_core::{
-    AtomicSegmentCursor, BandwidthLimiter, NetworkTransport, SegmentScheduler, SessionContext,
+    execute_segmented_transfer, execute_single_stream_transfer, AtomicSegmentCursor,
+    BandwidthLimiter, NetworkTransport, SegmentScheduler, SessionContext, TransferCounters,
 };
-use fetchtrek_ipc::{TaskProgress, TelemetrySnapshot};
+use fetchtrek_ipc::{SegmentProgress, TaskProgress, TelemetrySnapshot};
 use fetchtrek_persistence::{
-    rewind_cursor_to_cluster, Database, IntervalSet, NewTask, SegmentCheckpoint, TaskRecord,
-    TaskSegmentRecord,
+    rewind_cursor_with_bytes, CredentialVault, Database, InMemoryVault, IntervalSet, NewTask,
+    PersistenceError, SegmentCheckpoint, TaskRecord, TaskSegmentRecord,
 };
-use fetchtrek_storage::{AsyncStorage, PositionalStorage, SlabPool, SLAB_SIZE};
+use fetchtrek_storage::{AsyncStorage, PositionalStorage, SlabPool};
 use fetchtrek_types::{ByteRange, TaskState};
-use tokio::io::AsyncReadExt;
 use tokio::sync::{watch, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::error::DaemonError;
 
+const HEADER_USER_AGENT_KEY: &str = "__ft_user_agent";
+const HEADER_REFERER_KEY: &str = "__ft_referer";
+
 #[derive(Debug)]
 pub struct ActiveTaskSession {
     pub task_id: i64,
     pub uuid: String,
+    pub total_bytes: Arc<AtomicU64>,
     pub cancel_tx: watch::Sender<bool>,
     pub downloaded_bytes: Arc<AtomicU64>,
     pub bytes_received: Arc<AtomicU64>,
     pub bytes_committed: Arc<AtomicU64>,
     pub speed_bps: Arc<AtomicU64>,
-    pub active_connections: Arc<AtomicU16>,
+    pub active_connections: Arc<AtomicUsize>,
+    pub segment_cursors: Arc<std::sync::RwLock<Vec<Arc<AtomicSegmentCursor>>>>,
     pub context: Arc<SessionContext>,
     pub join_handle: Option<JoinHandle<Result<(), DaemonError>>>,
 }
@@ -42,6 +47,105 @@ impl ActiveTaskSession {
         let committed = self.bytes_committed.load(Ordering::Acquire);
         ((committed as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
     }
+}
+
+pub fn segments_to_progress(
+    total_bytes: u64,
+    segments: &[TaskSegmentRecord],
+) -> Vec<SegmentProgress> {
+    if total_bytes == 0 || segments.is_empty() {
+        return Vec::new();
+    }
+    segments
+        .iter()
+        .map(|seg| {
+            let len = seg.range_end.saturating_sub(seg.range_start) + 1;
+            let done = seg.current_cursor.saturating_sub(seg.range_start).min(len);
+            SegmentProgress {
+                start_ratio: (seg.range_start as f64 / total_bytes as f64).clamp(0.0, 1.0) as f32,
+                width_ratio: (done as f64 / total_bytes as f64).clamp(0.0, 1.0) as f32,
+                is_verified: seg.current_cursor > seg.range_end || seg.status == 3,
+            }
+        })
+        .collect()
+}
+
+fn cursors_to_progress(
+    total_bytes: u64,
+    cursors: &[Arc<AtomicSegmentCursor>],
+) -> Vec<SegmentProgress> {
+    if total_bytes == 0 || cursors.is_empty() {
+        return Vec::new();
+    }
+    cursors
+        .iter()
+        .map(|c| {
+            let (cur, limit) = c.current_progress();
+            let len = limit.saturating_sub(c.range_start) + 1;
+            let done = cur.saturating_sub(c.range_start).min(len);
+            SegmentProgress {
+                start_ratio: (c.range_start as f64 / total_bytes as f64).clamp(0.0, 1.0) as f32,
+                width_ratio: (done as f64 / total_bytes as f64).clamp(0.0, 1.0) as f32,
+                is_verified: cur > limit,
+            }
+        })
+        .collect()
+}
+
+fn persist_session_context(
+    db: &Database,
+    vault: &dyn CredentialVault,
+    task_id: i64,
+    cred_key: Option<&str>,
+    context: &SessionContext,
+) -> Result<(), DaemonError> {
+    if let (Some(key), Some(ref cookies)) = (cred_key, &context.cookies) {
+        if !cookies.is_empty() {
+            vault.store_secret(key, cookies.as_bytes())?;
+        }
+    }
+
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    if let Some(ref ua) = context.user_agent {
+        pairs.push((HEADER_USER_AGENT_KEY, ua.as_str()));
+    }
+    if let Some(ref referer) = context.referer {
+        pairs.push((HEADER_REFERER_KEY, referer.as_str()));
+    }
+    for (k, v) in &context.headers {
+        pairs.push((k.as_str(), v.as_str()));
+    }
+    if !pairs.is_empty() {
+        db.save_headers(task_id, &pairs)?;
+    }
+    Ok(())
+}
+
+fn restore_session_context(
+    db: &Database,
+    vault: &dyn CredentialVault,
+    task: &TaskRecord,
+) -> SessionContext {
+    let mut ctx = SessionContext::default();
+    if let Ok(rows) = db.get_headers(task.id) {
+        for (name, value) in rows {
+            if name == HEADER_USER_AGENT_KEY {
+                ctx.user_agent = Some(value);
+            } else if name == HEADER_REFERER_KEY {
+                ctx.referer = Some(value);
+            } else {
+                ctx.headers.push((name, value));
+            }
+        }
+    }
+    if let Some(ref cred_key) = task.vault_cred_id {
+        if let Ok(Some(secret_bytes)) = vault.retrieve_secret(cred_key) {
+            if let Ok(cookies) = String::from_utf8(secret_bytes) {
+                ctx.cookies = Some(cookies);
+            }
+        }
+    }
+    ctx
 }
 
 pub fn detect_stream_protocol(url: &str, mime_type: Option<&str>) -> Option<&'static str> {
@@ -329,9 +433,12 @@ pub struct TaskController {
     pub memory_pool: Arc<SlabPool>,
     pub limiter: Arc<BandwidthLimiter>,
     pub transport: Arc<dyn NetworkTransport>,
+    pub vault: Arc<std::sync::RwLock<Arc<dyn CredentialVault>>>,
     pub active_sessions: Arc<RwLock<HashMap<i64, ActiveTaskSession>>>,
     pub task_contexts: Arc<RwLock<HashMap<i64, Arc<SessionContext>>>>,
-    pub max_concurrent_tasks: usize,
+    pub max_concurrent_tasks: AtomicUsize,
+    pub cursor_rewind_bytes: AtomicU64,
+    pub sparse_preallocation: AtomicBool,
     pub default_download_dir: PathBuf,
     pub transition_locks: Arc<tokio::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
     pub simulate_rename_failure: Arc<AtomicBool>,
@@ -347,19 +454,66 @@ impl TaskController {
         max_concurrent_tasks: usize,
         default_download_dir: PathBuf,
     ) -> Self {
+        let vault: Arc<dyn CredentialVault> = Arc::new(InMemoryVault::new());
         Self {
             database,
             storage,
             memory_pool,
             limiter,
             transport,
+            vault: Arc::new(std::sync::RwLock::new(vault)),
             active_sessions: Arc::new(RwLock::new(HashMap::new())),
             task_contexts: Arc::new(RwLock::new(HashMap::new())),
-            max_concurrent_tasks,
+            max_concurrent_tasks: AtomicUsize::new(max_concurrent_tasks.max(1)),
+            cursor_rewind_bytes: AtomicU64::new(fetchtrek_persistence::CLUSTER_SIZE),
+            sparse_preallocation: AtomicBool::new(true),
             default_download_dir,
             transition_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             simulate_rename_failure: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn set_vault(&self, vault: Arc<dyn CredentialVault>) {
+        if let Ok(mut guard) = self.vault.write() {
+            *guard = vault;
+        }
+    }
+
+    pub fn vault_handle(&self) -> Arc<dyn CredentialVault> {
+        self.vault
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(InMemoryVault::new()))
+    }
+
+    pub fn apply_runtime_config(
+        &self,
+        max_active_tasks: usize,
+        cursor_rewind_kb: u32,
+        sparse_preallocation: bool,
+    ) {
+        self.max_concurrent_tasks
+            .store(max_active_tasks.clamp(1, 16), Ordering::Release);
+        self.cursor_rewind_bytes
+            .store((cursor_rewind_kb as u64) * 1024, Ordering::Release);
+        self.sparse_preallocation
+            .store(sparse_preallocation, Ordering::Release);
+    }
+
+    pub(crate) async fn run_db<F, R>(&self, f: F) -> Result<R, DaemonError>
+    where
+        F: FnOnce(&Database) -> Result<R, PersistenceError> + Send + 'static,
+        R: Send + 'static,
+    {
+        let db_arc = Arc::clone(&self.database);
+        tokio::task::spawn_blocking(move || {
+            let db = db_arc
+                .lock()
+                .map_err(|e| DaemonError::Internal(format!("Database lock poisoned: {e}")))?;
+            f(&db).map_err(DaemonError::from)
+        })
+        .await
+        .map_err(|e| DaemonError::Internal(format!("Database worker panicked: {e}")))?
     }
 
     pub fn set_simulate_rename_failure(&self, simulate: bool) {
@@ -479,18 +633,38 @@ impl TaskController {
         );
         new_task.etag = probe_res.etag;
         new_task.mime_type = probe_res.mime_type;
+        new_task.supports_ranges = detected_protocol.is_some() || probe_res.supports_ranges;
         new_task.status = TaskState::Queued;
+        let cred_key = context
+            .cookies
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .map(|_| format!("task-cookies:{uuid}"));
+        new_task.vault_cred_id = cred_key.clone();
 
-        let task_id = {
-            let db = self
-                .database
-                .lock()
-                .map_err(|e| DaemonError::Internal(e.to_string()))?;
-            db.create_task(&new_task)?
-        };
+        let vault_ref = self.vault_handle();
+        let context_for_persist = context.clone();
+        let cred_for_persist = cred_key.clone();
+        let supports_ranges = new_task.supports_ranges;
+        let etag_for_ctx = new_task.etag.clone();
+        let task_id = self
+            .run_db(move |db| {
+                let id = db.create_task(&new_task)?;
+                if let Err(e) = persist_session_context(
+                    db,
+                    vault_ref.as_ref(),
+                    id,
+                    cred_for_persist.as_deref(),
+                    &context_for_persist,
+                ) {
+                    return Err(PersistenceError::Vault(e.to_string()));
+                }
+                Ok(id)
+            })
+            .await?;
 
         let mut context = context;
-        if let Some(ref etag) = new_task.etag {
+        if let Some(ref etag) = etag_for_ctx {
             context.etag = Some(etag.clone());
         }
         if total_bytes > 0 {
@@ -502,8 +676,8 @@ impl TaskController {
             .await
             .insert(task_id, Arc::new(context));
 
-        // Pre-create initial segments with bounded connections
-        if total_bytes > 0 {
+        // Pre-create initial segments only when total_bytes > 0 and ranges are supported
+        if total_bytes > 0 && supports_ranges {
             let total_range = ByteRange::new(0, total_bytes - 1);
             let scheduler = SegmentScheduler::new(total_range);
             let initial_ranges = scheduler.split_initial(num_connections);
@@ -513,27 +687,20 @@ impl TaskController {
                     task_id, idx as u32, r.start, r.end, r.start, 0,
                 ));
             }
-            let db = self
-                .database
-                .lock()
-                .map_err(|e| DaemonError::Internal(e.to_string()))?;
-            db.save_segments(task_id, &db_segments)?;
+            self.run_db(move |db| db.save_segments(task_id, &db_segments))
+                .await?;
         }
 
         // Automatically start download if under concurrency ceiling
         let active_count = self.active_sessions.read().await.len();
-        if active_count < self.max_concurrent_tasks {
+        if active_count < self.max_concurrent_tasks.load(Ordering::Acquire) {
             self.start_task(task_id).await?;
         }
 
-        let record = {
-            let db = self
-                .database
-                .lock()
-                .map_err(|e| DaemonError::Internal(e.to_string()))?;
-            db.get_task_by_id(task_id)?
-                .ok_or_else(|| DaemonError::Internal(format!("Task {} not found", task_id)))?
-        };
+        let record = self
+            .run_db(move |db| db.get_task_by_id(task_id))
+            .await?
+            .ok_or_else(|| DaemonError::Internal(format!("Task {} not found", task_id)))?;
 
         Ok(record)
     }
@@ -547,14 +714,18 @@ impl TaskController {
             let task_lock = self_clone.acquire_task_lock(task_id).await;
             let _guard = task_lock.lock().await;
 
-            let task = {
-                let db = self_clone
-                    .database
-                    .lock()
-                    .map_err(|e| DaemonError::Internal(e.to_string()))?;
-                db.get_task_by_id(task_id)?
-                    .ok_or_else(|| DaemonError::Internal(format!("Task {} not found", task_id)))?
-            };
+            let vault_handle = self_clone.vault_handle();
+            let (task, restored_context) = self_clone
+                .run_db(move |db| {
+                    let t = db.get_task_by_id(task_id)?;
+                    let ctx = t
+                        .as_ref()
+                        .map(|rec| restore_session_context(db, vault_handle.as_ref(), rec));
+                    Ok((t, ctx))
+                })
+                .await?;
+            let task =
+                task.ok_or_else(|| DaemonError::Internal(format!("Task {} not found", task_id)))?;
 
             if task.status == TaskState::Completed {
                 return Ok(());
@@ -568,28 +739,20 @@ impl TaskController {
             }
 
             // 1. Transition state to Active in DB
-            {
-                let db = self_clone
-                    .database
-                    .lock()
-                    .map_err(|e| DaemonError::Internal(e.to_string()))?;
-                db.update_task_status(task_id, TaskState::Active)?;
-            }
+            self_clone
+                .run_db(move |db| db.update_task_status(task_id, TaskState::Active))
+                .await?;
 
             let dest_path = PathBuf::from(&task.destination_path);
             if let Some(parent) = dest_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
 
-            // 2. Session channels and metrics
-            let mut task_context_obj = (*self_clone
-                .task_contexts
-                .read()
-                .await
-                .get(&task_id)
-                .cloned()
-                .unwrap_or_else(|| Arc::new(SessionContext::default())))
-            .clone();
+            // 2. Session channels and metrics (restoring persisted headers/cookies if evicted)
+            let mut task_context_obj = match self_clone.task_contexts.read().await.get(&task_id) {
+                Some(cached) => (**cached).clone(),
+                None => restored_context.unwrap_or_default(),
+            };
             if task_context_obj.etag.is_none() && task.etag.is_some() {
                 task_context_obj.etag = task.etag.clone();
             }
@@ -598,11 +761,18 @@ impl TaskController {
             }
             let task_context = Arc::new(task_context_obj);
             let (cancel_tx, cancel_rx) = watch::channel(false);
-            let downloaded_bytes = Arc::new(AtomicU64::new(task.downloaded_bytes));
+            let use_single_stream = task.total_bytes == 0 || !task.supports_ranges;
+            let initial_downloaded = if task.protocol == "http" && use_single_stream {
+                0
+            } else {
+                task.downloaded_bytes
+            };
+            let downloaded_bytes = Arc::new(AtomicU64::new(initial_downloaded));
             let bytes_received = Arc::new(AtomicU64::new(0));
-            let bytes_committed = Arc::clone(&downloaded_bytes);
             let speed_bps = Arc::new(AtomicU64::new(0));
-            let active_connections = Arc::new(AtomicU16::new(0));
+            let active_connections = Arc::new(AtomicUsize::new(0));
+            let total_bytes_atomic = Arc::new(AtomicU64::new(task.total_bytes));
+            let session_cursors = Arc::new(std::sync::RwLock::new(Vec::new()));
 
             // Media stream routing (HLS / MPEG-DASH)
             if task.protocol == "hls" || task.protocol == "dash" {
@@ -619,12 +789,14 @@ impl TaskController {
                 let session = ActiveTaskSession {
                     task_id,
                     uuid: task.uuid,
+                    total_bytes: total_bytes_atomic,
                     cancel_tx,
                     downloaded_bytes: Arc::clone(&downloaded_bytes),
                     bytes_received: Arc::clone(&downloaded_bytes),
                     bytes_committed: Arc::clone(&downloaded_bytes),
                     speed_bps,
                     active_connections,
+                    segment_cursors: session_cursors,
                     context: task_context,
                     join_handle: Some(join_handle),
                 };
@@ -652,12 +824,14 @@ impl TaskController {
                 let session = ActiveTaskSession {
                     task_id,
                     uuid: task.uuid,
+                    total_bytes: total_bytes_atomic,
                     cancel_tx,
                     downloaded_bytes: Arc::clone(&downloaded_bytes),
                     bytes_received: Arc::clone(&downloaded_bytes),
                     bytes_committed: Arc::clone(&downloaded_bytes),
                     speed_bps,
                     active_connections,
+                    segment_cursors: session_cursors,
                     context: task_context,
                     join_handle: Some(join_handle),
                 };
@@ -671,221 +845,110 @@ impl TaskController {
                 return Ok(());
             }
 
-            // 3. Staging file allocation for HTTP (FT-QA-007)
+            // 3. Staging file allocation for HTTP (respecting sparse_preallocation & single-stream reset)
             let staging_path = task_staging_path(&dest_path, task_id);
-            if task.total_bytes > 0 {
+            if use_single_stream {
+                self_clone
+                    .storage
+                    .allocate_sparse(&staging_path, 0)
+                    .await
+                    .map_err(DaemonError::Storage)?;
+            } else if self_clone.sparse_preallocation.load(Ordering::Acquire) {
                 self_clone
                     .storage
                     .allocate_sparse(&staging_path, task.total_bytes)
                     .await
                     .map_err(DaemonError::Storage)?;
-            }
-
-            // 4. Load or create segment records
-            let mut segments = {
-                let db = self_clone
-                    .database
-                    .lock()
-                    .map_err(|e| DaemonError::Internal(e.to_string()))?;
-                db.get_segments(task_id)?
-            };
-
-            if segments.is_empty() && task.total_bytes > 0 {
-                let total_range = ByteRange::new(0, task.total_bytes - 1);
-                let scheduler = SegmentScheduler::new(total_range);
-                let initial_ranges = scheduler.split_initial(4);
-                for (idx, r) in initial_ranges.iter().enumerate() {
-                    segments.push(TaskSegmentRecord::new(
-                        task_id, idx as u32, r.start, r.end, r.start, 0,
-                    ));
+            } else {
+                if let Some(parent) = staging_path.parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
                 }
-                let db = self_clone
-                    .database
-                    .lock()
-                    .map_err(|e| DaemonError::Internal(e.to_string()))?;
-                db.save_segments(task_id, &segments)?;
+                tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&staging_path)
+                    .await
+                    .map_err(DaemonError::Io)?;
             }
 
-            let active_cursors: Vec<(u32, Arc<AtomicSegmentCursor>)> = segments
-                .iter()
-                .map(|seg| {
-                    (
-                        seg.segment_index,
+            // 4. Load or create segment scheduler when HTTP ranges & length are known
+            let scheduler: Option<Arc<SegmentScheduler>> = if !use_single_stream {
+                let mut segments = self_clone
+                    .run_db(move |db| db.get_segments(task_id))
+                    .await?;
+
+                if segments.is_empty() {
+                    let total_range = ByteRange::new(0, task.total_bytes - 1);
+                    let init_sched = SegmentScheduler::new(total_range);
+                    let initial_ranges = init_sched.split_initial(4);
+                    for (idx, r) in initial_ranges.iter().enumerate() {
+                        segments.push(TaskSegmentRecord::new(
+                            task_id, idx as u32, r.start, r.end, r.start, 0,
+                        ));
+                    }
+                    let segs_to_save = segments.clone();
+                    self_clone
+                        .run_db(move |db| db.save_segments(task_id, &segs_to_save))
+                        .await?;
+                }
+
+                let cursors: Vec<Arc<AtomicSegmentCursor>> = segments
+                    .iter()
+                    .map(|seg| {
                         Arc::new(AtomicSegmentCursor {
                             range_start: seg.range_start,
                             current_cursor: AtomicU64::new(seg.current_cursor),
                             limit_byte: AtomicU64::new(seg.range_end),
-                        }),
-                    )
-                })
-                .collect();
+                        })
+                    })
+                    .collect();
 
-            // 5. Spawn background ingestion coordinator task
+                if let Ok(mut guard) = session_cursors.write() {
+                    *guard = cursors.clone();
+                }
+
+                Some(Arc::new(SegmentScheduler::from_cursors(
+                    ByteRange::new(0, task.total_bytes - 1),
+                    cursors,
+                )))
+            } else {
+                None
+            };
+
+            // 5. Spawn HTTP ingestion task delegating transport loops to shared core executor
             let controller_clone = Arc::clone(&self_clone);
             let staging_clone = staging_path.clone();
             let dest_clone = dest_path.clone();
             let total_bytes = task.total_bytes;
+            let total_bytes_clone = Arc::clone(&total_bytes_atomic);
             let url_clone = task.url.clone();
             let downloaded_bytes_clone = Arc::clone(&downloaded_bytes);
             let bytes_received_clone = Arc::clone(&bytes_received);
-            let bytes_committed_clone = Arc::clone(&bytes_committed);
             let speed_bps_clone = Arc::clone(&speed_bps);
             let active_conns_clone = Arc::clone(&active_connections);
             let cancel_rx_task = cancel_rx.clone();
-            let cursors_for_workers = active_cursors.clone();
             let context_for_session = Arc::clone(&task_context);
+            let cursors_sync_clone = Arc::clone(&session_cursors);
 
             let join_handle = tokio::spawn(async move {
-                let mut worker_handles = Vec::with_capacity(cursors_for_workers.len());
-
-                for (_seg_idx, cursor) in &cursors_for_workers {
-                    let cur = cursor.current_cursor.load(Ordering::Acquire);
-                    let limit = cursor.limit_byte.load(Ordering::Acquire);
-                    if cur > limit {
-                        continue;
-                    }
-
-                    let transport = Arc::clone(&controller_clone.transport);
-                    let storage = Arc::clone(&controller_clone.storage);
-                    let slab_pool = Arc::clone(&controller_clone.memory_pool);
-                    let limiter = Arc::clone(&controller_clone.limiter);
-                    let active_conns = Arc::clone(&active_conns_clone);
-                    let downloaded_bytes = Arc::clone(&downloaded_bytes_clone);
-                    let bytes_received_worker = Arc::clone(&bytes_received_clone);
-                    let bytes_committed_worker = Arc::clone(&bytes_committed_clone);
-                    let cursor_clone = Arc::clone(cursor);
-                    let mut cancel_rx_worker = cancel_rx_task.clone();
-                    let url = url_clone.clone();
-                    let dest = staging_clone.clone();
-                    let worker_context = Arc::clone(&context_for_session);
-
-                    let worker_handle = tokio::spawn(async move {
-                        struct ConnGuard(Arc<AtomicU16>);
-                        impl Drop for ConnGuard {
-                            fn drop(&mut self) {
-                                self.0.fetch_sub(1, Ordering::SeqCst);
-                            }
-                        }
-                        active_conns.fetch_add(1, Ordering::SeqCst);
-                        let _guard = ConnGuard(active_conns);
-
-                        let start_pos = cursor_clone.current_cursor.load(Ordering::Acquire);
-                        let end_pos = cursor_clone.limit_byte.load(Ordering::Acquire);
-                        if start_pos > end_pos {
-                            return Ok::<(), DaemonError>(());
-                        }
-
-                        let stream_range = ByteRange::new(start_pos, end_pos);
-                        let mut stream = match transport
-                            .open_range_stream(&url, stream_range, &worker_context)
-                            .await
-                        {
-                            Ok(s) => s,
-                            Err(e) => {
-                                return Err(DaemonError::Internal(format!(
-                                    "Failed to open range stream: {}",
-                                    e
-                                )))
-                            }
-                        };
-                        let mut bytes_read_from_stream: u64 = 0;
-                        let expected_stream_len = stream_range.len();
-
-                        loop {
-                            if *cancel_rx_worker.borrow() {
-                                break;
-                            }
-
-                            let cur_pos = cursor_clone.current_cursor.load(Ordering::Acquire);
-                            let cur_limit = cursor_clone.limit_byte.load(Ordering::Acquire);
-                            if cur_pos > cur_limit {
-                                break;
-                            }
-
-                            let remaining = cur_limit - cur_pos + 1;
-                            let max_read = (remaining as usize).min(SLAB_SIZE);
-
-                            tokio::select! {
-                                _ = cancel_rx_worker.changed() => {
-                                    if *cancel_rx_worker.borrow() {
-                                        return Ok(());
-                                    }
-                                }
-                                _ = slab_pool.wait_for_backpressure_relief() => {}
-                            }
-
-                            let mut slab = tokio::select! {
-                                _ = cancel_rx_worker.changed() => {
-                                    if *cancel_rx_worker.borrow() {
-                                        return Ok(());
-                                    }
-                                    continue;
-                                }
-                                s = slab_pool.acquire_async() => s,
-                            };
-
-                            let buf = slab.as_mut_slice();
-                            let n = tokio::select! {
-                                _ = cancel_rx_worker.changed() => {
-                                    if *cancel_rx_worker.borrow() {
-                                        return Ok(());
-                                    }
-                                    continue;
-                                }
-                                res = stream.read(&mut buf[..max_read]) => {
-                                    match res {
-                                        Ok(0) => {
-                                            if bytes_read_from_stream < expected_stream_len && cur_pos <= cur_limit {
-                                                return Err(DaemonError::Internal("Connection reset early".to_string()));
-                                            }
-                                            break;
-                                        }
-                                        Ok(n) => {
-                                            bytes_read_from_stream += n as u64;
-                                            if bytes_read_from_stream > expected_stream_len {
-                                                return Err(DaemonError::Internal("Stream delivered more bytes than requested range".to_string()));
-                                            }
-                                            bytes_received_worker.fetch_add(n as u64, Ordering::Relaxed);
-                                            n
-                                        }
-                                        Err(e) => return Err(DaemonError::Internal(format!("Read error: {}", e))),
-                                    }
-                                }
-                            };
-
-                            if !limiter.is_unlimited() {
-                                limiter.acquire(n).await;
-                            }
-
-                            slab.valid_bytes = n;
-                            storage
-                                .write_positional(&dest, cur_pos, slab)
-                                .await
-                                .map_err(DaemonError::Storage)?;
-
-                            cursor_clone.advance_cursor(n as u64);
-                            bytes_committed_worker.fetch_add(n as u64, Ordering::Relaxed);
-                            downloaded_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        }
-
-                        Ok(())
-                    });
-
-                    worker_handles.push(worker_handle);
-                }
-
-                // Spawn progress & SQLite micro-transaction ticker (1,000ms cadence)
-                let progress_database = Arc::clone(&controller_clone.database);
+                // Progress & SQLite checkpoint ticker (1,000ms cadence via spawn_blocking)
+                let progress_controller = Arc::clone(&controller_clone);
                 let progress_received = Arc::clone(&bytes_received_clone);
-                let progress_committed = Arc::clone(&bytes_committed_clone);
+                let progress_committed = Arc::clone(&downloaded_bytes_clone);
                 let progress_speed = Arc::clone(&speed_bps_clone);
+                let progress_scheduler = scheduler.clone();
+                let progress_session_cursors = Arc::clone(&cursors_sync_clone);
                 let mut progress_cancel = cancel_rx_task.clone();
-                let cursors_for_progress = cursors_for_workers.clone();
 
                 let progress_handle = tokio::spawn(async move {
                     let mut interval =
                         tokio::time::interval(tokio::time::Duration::from_millis(1000));
                     let mut last_received = progress_received.load(Ordering::Acquire);
+                    let mut last_saved_seg_count = progress_scheduler
+                        .as_ref()
+                        .map(|s| s.active_cursor_count())
+                        .unwrap_or(0);
 
                     loop {
                         tokio::select! {
@@ -907,50 +970,125 @@ impl TaskController {
                                     cur_committed
                                 };
 
-                                let checkpoints: Vec<SegmentCheckpoint> = cursors_for_progress
-                                    .iter()
-                                    .map(|(idx, c)| {
-                                        let (cur, limit) = c.current_progress();
-                                        let status = if cur > limit { 3 } else { 1 };
-                                        SegmentCheckpoint::new(*idx, cur, status, IntervalSet::new())
-                                    })
-                                    .collect();
+                                if let Some(ref sched) = progress_scheduler {
+                                    let live_cursors = sched.cursors();
+                                    if let Ok(mut guard) = progress_session_cursors.write() {
+                                        *guard = live_cursors.clone();
+                                    }
 
-                                if let Ok(db) = progress_database.lock() {
-                                    let _ = db.checkpoint_progress(task_id, clamped_committed, &checkpoints);
+                                    let cur_count = live_cursors.len();
+                                    if cur_count > last_saved_seg_count {
+                                        last_saved_seg_count = cur_count;
+                                        let expanded: Vec<TaskSegmentRecord> = live_cursors
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, c)| {
+                                                let (cur, limit) = c.current_progress();
+                                                let status = if cur > limit { 3 } else { 1 };
+                                                TaskSegmentRecord::new(
+                                                    task_id, i as u32, c.range_start, limit, cur, status,
+                                                )
+                                            })
+                                            .collect();
+                                        let _ = progress_controller
+                                            .run_db(move |db| {
+                                                db.save_segments(task_id, &expanded)?;
+                                                db.checkpoint_progress(task_id, clamped_committed, &[])
+                                            })
+                                            .await;
+                                    } else {
+                                        let checkpoints: Vec<SegmentCheckpoint> = live_cursors
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, c)| {
+                                                let (cur, limit) = c.current_progress();
+                                                let status = if cur > limit { 3 } else { 1 };
+                                                SegmentCheckpoint::new(
+                                                    i as u32,
+                                                    cur,
+                                                    status,
+                                                    IntervalSet::new(),
+                                                )
+                                            })
+                                            .collect();
+                                        let _ = progress_controller
+                                            .run_db(move |db| {
+                                                db.checkpoint_progress(
+                                                    task_id,
+                                                    clamped_committed,
+                                                    &checkpoints,
+                                                )
+                                            })
+                                            .await;
+                                    }
+                                } else {
+                                    let _ = progress_controller
+                                        .run_db(move |db| {
+                                            db.checkpoint_progress(task_id, clamped_committed, &[])
+                                        })
+                                        .await;
                                 }
                             }
                         }
                     }
                 });
 
-                // Await workers
-                let mut worker_error = None;
-                for handle in worker_handles {
-                    match handle.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            worker_error = Some(e);
-                            break;
-                        }
-                        Err(e) => {
-                            worker_error =
-                                Some(DaemonError::Internal(format!("Worker panicked: {}", e)));
-                            break;
-                        }
-                    }
-                }
+                let counters = TransferCounters {
+                    bytes_received: Arc::clone(&bytes_received_clone),
+                    bytes_committed: Arc::clone(&downloaded_bytes_clone),
+                    active_connections: Arc::clone(&active_conns_clone),
+                };
+
+                let transfer_result: Result<Option<u64>, DaemonError> =
+                    if let Some(ref sched) = scheduler {
+                        let worker_count = sched.active_cursor_count().clamp(1, 32);
+                        execute_segmented_transfer(
+                            Arc::clone(&controller_clone.transport),
+                            controller_clone.storage.clone(),
+                            Arc::clone(&controller_clone.memory_pool),
+                            Arc::clone(sched),
+                            url_clone,
+                            staging_clone.clone(),
+                            (*context_for_session).clone(),
+                            worker_count,
+                            fetchtrek_persistence::CLUSTER_SIZE,
+                            Some(Arc::clone(&controller_clone.limiter)),
+                            counters,
+                            cancel_rx_task.clone(),
+                        )
+                        .await
+                        .map(|()| None)
+                        .map_err(|e| DaemonError::Internal(e.to_string()))
+                    } else {
+                        execute_single_stream_transfer(
+                            Arc::clone(&controller_clone.transport),
+                            controller_clone.storage.clone(),
+                            Arc::clone(&controller_clone.memory_pool),
+                            &url_clone,
+                            staging_clone.clone(),
+                            &context_for_session,
+                            Some(Arc::clone(&controller_clone.limiter)),
+                            counters,
+                            cancel_rx_task.clone(),
+                        )
+                        .await
+                        .map(Some)
+                        .map_err(|e| DaemonError::Internal(e.to_string()))
+                    };
 
                 progress_handle.abort();
                 let _ = progress_handle.await;
 
                 let was_cancelled = *cancel_rx_task.borrow();
 
-                if let Some(err) = worker_error {
+                if let Err(err) = transfer_result {
                     if !was_cancelled {
-                        if let Ok(db) = controller_clone.database.lock() {
-                            let _ = db.update_task_status(task_id, TaskState::Failed);
-                        }
+                        let err_msg = err.to_string();
+                        let _ = controller_clone
+                            .run_db(move |db| {
+                                db.update_task_failure(task_id, TaskState::Failed, &err_msg)
+                            })
+                            .await;
                         if staging_clone.exists() {
                             let _ = tokio::fs::remove_file(&staging_clone).await;
                         }
@@ -962,50 +1100,26 @@ impl TaskController {
                         controller_clone.check_and_start_next_queued().await;
                         return Err(err);
                     }
-                }
+                } else if !was_cancelled {
+                    let streamed_len = transfer_result.unwrap_or(None);
+                    let final_total = match streamed_len {
+                        Some(n) if total_bytes == 0 => n,
+                        Some(n) if !task.supports_ranges => n,
+                        _ => total_bytes,
+                    };
 
-                if was_cancelled {
-                    // Rewind segment cursors to 64 KiB boundary and persist Paused
-                    let checkpoints: Vec<SegmentCheckpoint> = cursors_for_workers
-                        .iter()
-                        .map(|(idx, c)| {
-                            let (cur, _) = c.current_progress();
-                            let rewound = rewind_cursor_to_cluster(cur, c.range_start);
-                            SegmentCheckpoint::new(*idx, rewound, 0, IntervalSet::new())
-                        })
-                        .collect();
-
-                    let mut total_rewound_downloaded = 0u64;
-                    for c in &checkpoints {
-                        if let Some((_, cursor)) = cursors_for_workers
-                            .iter()
-                            .find(|(idx, _)| *idx == c.segment_index)
-                        {
-                            total_rewound_downloaded +=
-                                c.current_cursor.saturating_sub(cursor.range_start);
-                        }
-                    }
-
-                    if let Ok(db) = controller_clone.database.lock() {
-                        let _ =
-                            db.checkpoint_progress(task_id, total_rewound_downloaded, &checkpoints);
-                        let _ = db.update_task_status(task_id, TaskState::Paused);
-                    }
-                } else {
-                    // Finalize staging file and safely commit to destination path
                     let simulate_err = controller_clone
                         .simulate_rename_failure
                         .load(Ordering::Acquire);
 
                     let finalize_res = async {
-                        if total_bytes > 0 {
+                        if final_total > 0 || staging_clone.exists() {
                             controller_clone
                                 .storage
-                                .finalize_file(&staging_clone, total_bytes)
+                                .finalize_file(&staging_clone, final_total)
                                 .await
                                 .map_err(DaemonError::Storage)?;
                         }
-
                         if staging_clone.exists() {
                             commit_staging_to_destination_ext(
                                 &staging_clone,
@@ -1019,13 +1133,16 @@ impl TaskController {
                     .await;
 
                     if let Err(err) = finalize_res {
+                        let err_msg = err.to_string();
                         eprintln!(
                             "[fetchtrek-daemon] Task {} finalization failed: {}",
-                            task_id, err
+                            task_id, err_msg
                         );
-                        if let Ok(db) = controller_clone.database.lock() {
-                            let _ = db.update_task_status(task_id, TaskState::Failed);
-                        }
+                        let _ = controller_clone
+                            .run_db(move |db| {
+                                db.update_task_failure(task_id, TaskState::Failed, &err_msg)
+                            })
+                            .await;
                         controller_clone
                             .active_sessions
                             .write()
@@ -1035,21 +1152,78 @@ impl TaskController {
                         return Err(err);
                     }
 
-                    let final_checkpoints: Vec<SegmentCheckpoint> = cursors_for_workers
-                        .iter()
-                        .map(|(idx, c)| {
-                            SegmentCheckpoint::new(
-                                *idx,
-                                c.limit_byte.load(Ordering::Acquire) + 1,
-                                3,
-                                IntervalSet::new(),
-                            )
-                        })
-                        .collect();
+                    total_bytes_clone.store(final_total, Ordering::Release);
+                    downloaded_bytes_clone.store(final_total, Ordering::Release);
 
-                    if let Ok(db) = controller_clone.database.lock() {
-                        let _ = db.checkpoint_progress(task_id, total_bytes, &final_checkpoints);
-                        let _ = db.update_task_status(task_id, TaskState::Completed);
+                    let final_segments: Option<Vec<TaskSegmentRecord>> =
+                        scheduler.as_ref().map(|sched| {
+                            sched
+                                .cursors()
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, c)| {
+                                    let limit = c.limit_byte.load(Ordering::Acquire);
+                                    TaskSegmentRecord::new(
+                                        task_id,
+                                        idx as u32,
+                                        c.range_start,
+                                        limit,
+                                        limit + 1,
+                                        3,
+                                    )
+                                })
+                                .collect()
+                        });
+
+                    let _ = controller_clone
+                        .run_db(move |db| {
+                            if let Some(ref segs) = final_segments {
+                                db.save_segments(task_id, segs)?;
+                            }
+                            db.update_task_total_bytes(task_id, final_total, final_total)?;
+                            db.update_task_status(task_id, TaskState::Completed)
+                        })
+                        .await;
+                }
+
+                if was_cancelled {
+                    let rewind_bytes = controller_clone.cursor_rewind_bytes.load(Ordering::Acquire);
+                    if let Some(ref sched) = scheduler {
+                        let cursors = sched.cursors();
+                        let mut total_rewound_downloaded = 0u64;
+                        let updated_segs: Vec<TaskSegmentRecord> = cursors
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, c)| {
+                                let (cur, limit) = c.current_progress();
+                                let rewound =
+                                    rewind_cursor_with_bytes(cur, c.range_start, rewind_bytes);
+                                total_rewound_downloaded += rewound.saturating_sub(c.range_start);
+                                TaskSegmentRecord::new(
+                                    task_id,
+                                    idx as u32,
+                                    c.range_start,
+                                    limit,
+                                    rewound,
+                                    0,
+                                )
+                            })
+                            .collect();
+
+                        let _ = controller_clone
+                            .run_db(move |db| {
+                                db.save_segments(task_id, &updated_segs)?;
+                                db.checkpoint_progress(task_id, total_rewound_downloaded, &[])?;
+                                db.update_task_status(task_id, TaskState::Paused)
+                            })
+                            .await;
+                    } else {
+                        let _ = controller_clone
+                            .run_db(move |db| {
+                                db.checkpoint_progress(task_id, 0, &[])?;
+                                db.update_task_status(task_id, TaskState::Paused)
+                            })
+                            .await;
                     }
                 }
 
@@ -1066,12 +1240,14 @@ impl TaskController {
             let session = ActiveTaskSession {
                 task_id,
                 uuid: task.uuid,
+                total_bytes: total_bytes_atomic,
                 cancel_tx,
                 downloaded_bytes: Arc::clone(&downloaded_bytes),
                 bytes_received,
-                bytes_committed,
+                bytes_committed: downloaded_bytes,
                 speed_bps,
                 active_connections,
+                segment_cursors: session_cursors,
                 context: task_context,
                 join_handle: Some(join_handle),
             };
@@ -1112,27 +1288,25 @@ impl TaskController {
             sessions.remove(&task_id);
         }
 
-        // Rewind segment cursors in DB to 64 KiB boundary and persist Paused
-        {
-            let db = self
-                .database
-                .lock()
-                .map_err(|e| DaemonError::Internal(e.to_string()))?;
+        // Rewind segment cursors by configured safety window and persist Paused
+        let rewind_bytes = self.cursor_rewind_bytes.load(Ordering::Acquire);
+        self.run_db(move |db| {
             let segments = db.get_segments(task_id)?;
             let mut total_rewound_downloaded = 0u64;
             let checkpoints: Vec<SegmentCheckpoint> = segments
                 .into_iter()
                 .map(|seg| {
                     let rewound_cursor =
-                        rewind_cursor_to_cluster(seg.current_cursor, seg.range_start);
+                        rewind_cursor_with_bytes(seg.current_cursor, seg.range_start, rewind_bytes);
                     total_rewound_downloaded += rewound_cursor.saturating_sub(seg.range_start);
                     SegmentCheckpoint::new(seg.segment_index, rewound_cursor, 0, IntervalSet::new())
                 })
                 .collect();
 
             db.checkpoint_progress(task_id, total_rewound_downloaded, &checkpoints)?;
-            db.update_task_status(task_id, TaskState::Paused)?;
-        }
+            db.update_task_status(task_id, TaskState::Paused)
+        })
+        .await?;
 
         self.check_and_start_next_queued().await;
 
@@ -1144,15 +1318,12 @@ impl TaskController {
         let _guard = task_lock.lock().await;
 
         let active_count = self.active_sessions.read().await.len();
-        if active_count < self.max_concurrent_tasks {
+        if active_count < self.max_concurrent_tasks.load(Ordering::Acquire) {
             drop(_guard);
             self.start_task(task_id).await?;
         } else {
-            let db = self
-                .database
-                .lock()
-                .map_err(|e| DaemonError::Internal(e.to_string()))?;
-            db.update_task_status(task_id, TaskState::Queued)?;
+            self.run_db(move |db| db.update_task_status(task_id, TaskState::Queued))
+                .await?;
         }
         Ok(())
     }
@@ -1188,21 +1359,24 @@ impl TaskController {
             sessions.remove(&task_id);
         }
 
-        let (dest_path, prev_status, protocol) = {
-            let db = self
-                .database
-                .lock()
-                .map_err(|e| DaemonError::Internal(e.to_string()))?;
-            let task = db.get_task_by_id(task_id)?;
-            let status = task.as_ref().map(|t| t.status);
-            let path = task.as_ref().map(|t| PathBuf::from(&t.destination_path));
-            let proto = task
-                .as_ref()
-                .map(|t| t.protocol.clone())
-                .unwrap_or_default();
-            db.delete_task(task_id)?;
-            (path, status, proto)
-        };
+        let (dest_path, prev_status, protocol, vault_cred_id) = self
+            .run_db(move |db| {
+                let task = db.get_task_by_id(task_id)?;
+                let status = task.as_ref().map(|t| t.status);
+                let path = task.as_ref().map(|t| PathBuf::from(&t.destination_path));
+                let proto = task
+                    .as_ref()
+                    .map(|t| t.protocol.clone())
+                    .unwrap_or_default();
+                let cred_id = task.and_then(|t| t.vault_cred_id);
+                db.delete_task(task_id)?;
+                Ok((path, status, proto, cred_id))
+            })
+            .await?;
+
+        if let Some(ref cred_id) = vault_cred_id {
+            let _ = self.vault_handle().delete_secret(cred_id);
+        }
 
         if let Some(ref path) = dest_path {
             let staging_path = task_staging_path(path, task_id);
@@ -1240,29 +1414,27 @@ impl TaskController {
         let mut tasks = Vec::with_capacity(sessions.len());
         let mut global_speed = 0u64;
 
-        let db = self
-            .database
-            .lock()
-            .map_err(|e| DaemonError::Internal(e.to_string()))?;
-
         for session in sessions.values() {
             let downloaded = session.downloaded_bytes.load(Ordering::Acquire);
+            let total_bytes = session.total_bytes.load(Ordering::Acquire);
             let speed = session.speed_bps.load(Ordering::Acquire);
-            let conns = session.active_connections.load(Ordering::Acquire);
+            let conns = session
+                .active_connections
+                .load(Ordering::Acquire)
+                .min(u16::MAX as usize) as u16;
             global_speed += speed;
-
-            let total_bytes = db
-                .get_task_by_id(session.task_id)
-                .ok()
-                .flatten()
-                .map(|t| t.total_bytes)
-                .unwrap_or(0);
 
             let clamped_downloaded = if total_bytes > 0 {
                 downloaded.min(total_bytes)
             } else {
                 downloaded
             };
+
+            let segments = session
+                .segment_cursors
+                .read()
+                .map(|c| cursors_to_progress(total_bytes, &c))
+                .unwrap_or_default();
 
             tasks.push(TaskProgress {
                 task_id: session.task_id,
@@ -1271,6 +1443,7 @@ impl TaskController {
                 speed_bps: speed,
                 active_connections: conns,
                 status: TaskState::Active,
+                segments,
             });
         }
 
@@ -1284,22 +1457,26 @@ impl TaskController {
     }
 
     pub async fn check_and_start_next_queued(self: &Arc<Self>) {
+        let max_active = self.max_concurrent_tasks.load(Ordering::Acquire);
         let active_count = self.active_sessions.read().await.len();
-        if active_count < self.max_concurrent_tasks {
-            let next_task = {
-                if let Ok(db) = self.database.lock() {
-                    db.list_tasks(Some(TaskState::Queued))
-                        .ok()
-                        .and_then(|list| list.into_iter().next())
-                } else {
-                    None
-                }
-            };
+        if active_count < max_active {
+            let slots = max_active - active_count;
+            let next_tasks = self
+                .run_db(move |db| {
+                    let list = db.list_tasks(Some(TaskState::Queued))?;
+                    Ok(list
+                        .into_iter()
+                        .take(slots)
+                        .map(|t| t.id)
+                        .collect::<Vec<_>>())
+                })
+                .await
+                .unwrap_or_default();
 
-            if let Some(task) = next_task {
+            for next_id in next_tasks {
                 let self_clone = Arc::clone(self);
                 tokio::spawn(async move {
-                    let _ = self_clone.start_task(task.id).await;
+                    let _ = self_clone.start_task(next_id).await;
                 });
             }
         }
