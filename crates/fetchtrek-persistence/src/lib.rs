@@ -14,7 +14,7 @@ pub use recovery::{
 };
 pub use repository::{NewTask, SegmentCheckpoint, TaskRecord, TaskRepository, TaskSegmentRecord};
 pub use rusqlite;
-pub use vault::{default_vault, CredentialVault, InMemoryVault};
+pub use vault::{default_vault, lazy_vault, CredentialVault, InMemoryVault};
 
 #[cfg(windows)]
 pub use vault::{dpapi_decrypt, dpapi_encrypt, DpapiVault};

@@ -8,9 +8,7 @@ use fetchtrek_ipc::{
     IpcFrame, IpcRequest, IpcResponse, IpcServer, IpcStream, SegmentProgress, TaskSummary,
     TelemetryBroadcaster, OP_PING, TELEMETRY_INTERVAL_MS,
 };
-use fetchtrek_persistence::{
-    default_vault, CredentialVault, Database, PersistenceError, TaskRecord,
-};
+use fetchtrek_persistence::{lazy_vault, CredentialVault, Database, PersistenceError, TaskRecord};
 use fetchtrek_protocols::HttpTransport;
 use fetchtrek_storage::{PositionalStorage, SlabPool};
 use fetchtrek_types::TaskState;
@@ -148,8 +146,8 @@ impl DaemonEngine {
             None => BandwidthLimiter::unlimited(),
         };
         let transport: Arc<dyn NetworkTransport> = Arc::new(HttpTransport::new());
-        let vault_db = Database::open(config.data_dir.join("vault.db")).ok();
-        let vault: Arc<dyn CredentialVault> = Arc::from(default_vault(vault_db));
+        let vault: Arc<dyn CredentialVault> =
+            Arc::from(lazy_vault(config.data_dir.join("vault.db")));
 
         // 5. Shared DB & Task Controller
         let db_arc = Arc::new(std::sync::Mutex::new(db));

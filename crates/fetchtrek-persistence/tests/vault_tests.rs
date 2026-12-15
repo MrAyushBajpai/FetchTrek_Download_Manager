@@ -155,3 +155,27 @@ fn test_zero_plaintext_in_database_integration() {
     assert!(vault.delete_secret(cred_key).unwrap());
     assert_eq!(vault.retrieve_secret(cred_key).unwrap(), None);
 }
+
+#[cfg(windows)]
+#[test]
+fn test_lazy_vault_avoids_creating_db_until_store() {
+    let temp = TempDbGuard::new("lazy_vault");
+    assert!(!temp.path.exists());
+
+    let vault = DpapiVault::from_path(&temp.path);
+    assert_eq!(vault.retrieve_secret("missing").unwrap(), None);
+    assert!(!vault.delete_secret("missing").unwrap());
+    assert!(
+        !temp.path.exists(),
+        "lazy vault must not open or create SQLite file until store_secret"
+    );
+
+    vault.store_secret("k1", b"secret-token").unwrap();
+    assert!(temp.path.exists());
+    assert_eq!(
+        vault.retrieve_secret("k1").unwrap(),
+        Some(b"secret-token".to_vec())
+    );
+    assert!(vault.delete_secret("k1").unwrap());
+    assert_eq!(vault.retrieve_secret("k1").unwrap(), None);
+}

@@ -157,13 +157,20 @@ pub fn dpapi_decrypt(ciphertext: &[u8]) -> Result<Vec<u8>, PersistenceError> {
 }
 
 #[cfg(windows)]
+#[cfg(windows)]
+enum VaultBacking {
+    LazyPath(std::path::PathBuf),
+    Opened(Database),
+}
+
+#[cfg(windows)]
 pub struct DpapiVault {
-    db: Mutex<Database>,
+    backing: Mutex<VaultBacking>,
 }
 
 #[cfg(windows)]
 impl DpapiVault {
-    pub fn new(db: Database) -> Result<Self, PersistenceError> {
+    fn ensure_schema(db: &Database) -> Result<(), PersistenceError> {
         db.connection().execute(
             "CREATE TABLE IF NOT EXISTS vault_store (
                 key TEXT PRIMARY KEY,
@@ -171,7 +178,65 @@ impl DpapiVault {
             );",
             [],
         )?;
-        Ok(Self { db: Mutex::new(db) })
+        Ok(())
+    }
+
+    pub fn new(db: Database) -> Result<Self, PersistenceError> {
+        Self::ensure_schema(&db)?;
+        Ok(Self {
+            backing: Mutex::new(VaultBacking::Opened(db)),
+        })
+    }
+
+    pub fn from_path(path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            backing: Mutex::new(VaultBacking::LazyPath(path.into())),
+        }
+    }
+
+    fn with_db_for_read_or_delete<T, F>(
+        &self,
+        missing_default: T,
+        op: F,
+    ) -> Result<T, PersistenceError>
+    where
+        F: FnOnce(&Database) -> Result<T, PersistenceError>,
+    {
+        let mut guard = self
+            .backing
+            .lock()
+            .map_err(|e| PersistenceError::Vault(e.to_string()))?;
+        if let VaultBacking::LazyPath(ref path) = *guard {
+            if !path.exists() {
+                return Ok(missing_default);
+            }
+            let db = Database::open(path)?;
+            Self::ensure_schema(&db)?;
+            *guard = VaultBacking::Opened(db);
+        }
+        match *guard {
+            VaultBacking::Opened(ref db) => op(db),
+            VaultBacking::LazyPath(_) => unreachable!(),
+        }
+    }
+
+    fn with_db_for_write<T, F>(&self, op: F) -> Result<T, PersistenceError>
+    where
+        F: FnOnce(&Database) -> Result<T, PersistenceError>,
+    {
+        let mut guard = self
+            .backing
+            .lock()
+            .map_err(|e| PersistenceError::Vault(e.to_string()))?;
+        if let VaultBacking::LazyPath(ref path) = *guard {
+            let db = Database::open(path)?;
+            Self::ensure_schema(&db)?;
+            *guard = VaultBacking::Opened(db);
+        }
+        match *guard {
+            VaultBacking::Opened(ref db) => op(db),
+            VaultBacking::LazyPath(_) => unreachable!(),
+        }
     }
 }
 
@@ -179,44 +244,41 @@ impl DpapiVault {
 impl CredentialVault for DpapiVault {
     fn store_secret(&self, key: &str, secret: &[u8]) -> Result<(), PersistenceError> {
         let ciphertext = dpapi_encrypt(secret)?;
-        let db = self
-            .db
-            .lock()
-            .map_err(|e| PersistenceError::Vault(e.to_string()))?;
-        db.connection().execute(
-            "INSERT OR REPLACE INTO vault_store (key, ciphertext) VALUES (?1, ?2);",
-            rusqlite::params![key, ciphertext],
-        )?;
-        Ok(())
+        self.with_db_for_write(|db| {
+            db.connection().execute(
+                "INSERT OR REPLACE INTO vault_store (key, ciphertext) VALUES (?1, ?2);",
+                rusqlite::params![key, ciphertext],
+            )?;
+            Ok(())
+        })
     }
 
     fn retrieve_secret(&self, key: &str) -> Result<Option<Vec<u8>>, PersistenceError> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|e| PersistenceError::Vault(e.to_string()))?;
-        let mut stmt = db
-            .connection()
-            .prepare("SELECT ciphertext FROM vault_store WHERE key = ?1;")?;
-        let mut rows = stmt.query([key])?;
-        if let Some(row) = rows.next()? {
-            let ciphertext: Vec<u8> = row.get(0)?;
-            let plaintext = dpapi_decrypt(&ciphertext)?;
-            Ok(Some(plaintext))
-        } else {
-            Ok(None)
+        let maybe_cipher = self.with_db_for_read_or_delete(None, |db| {
+            let mut stmt = db
+                .connection()
+                .prepare("SELECT ciphertext FROM vault_store WHERE key = ?1;")?;
+            let mut rows = stmt.query([key])?;
+            if let Some(row) = rows.next()? {
+                let ciphertext: Vec<u8> = row.get(0)?;
+                Ok(Some(ciphertext))
+            } else {
+                Ok(None)
+            }
+        })?;
+        match maybe_cipher {
+            Some(ciphertext) => Ok(Some(dpapi_decrypt(&ciphertext)?)),
+            None => Ok(None),
         }
     }
 
     fn delete_secret(&self, key: &str) -> Result<bool, PersistenceError> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|e| PersistenceError::Vault(e.to_string()))?;
-        let rows = db
-            .connection()
-            .execute("DELETE FROM vault_store WHERE key = ?1;", [key])?;
-        Ok(rows > 0)
+        self.with_db_for_read_or_delete(false, |db| {
+            let rows = db
+                .connection()
+                .execute("DELETE FROM vault_store WHERE key = ?1;", [key])?;
+            Ok(rows > 0)
+        })
     }
 
     fn is_hardware_or_os_backed(&self) -> bool {
@@ -238,4 +300,18 @@ pub fn default_vault(db: Option<Database>) -> Box<dyn CredentialVault> {
     let _ = db;
 
     Box::new(InMemoryVault::new())
+}
+
+/// Returns an OS-backed vault that opens its SQLite store lazily on first write.
+pub fn lazy_vault(path: std::path::PathBuf) -> Box<dyn CredentialVault> {
+    #[cfg(windows)]
+    {
+        Box::new(DpapiVault::from_path(path))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Box::new(InMemoryVault::new())
+    }
 }
