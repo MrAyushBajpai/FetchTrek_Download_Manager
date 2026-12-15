@@ -1,8 +1,8 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
-use fetchtrek_storage::{AsyncStorage, SlabPool, SLAB_SIZE};
+use fetchtrek_storage::{AsyncStorage, LeasedSlab, SlabPool, SLAB_SIZE};
 use fetchtrek_types::{
     ByteRange, FetchTrekError, NetworkError, StorageError, TaskEvent, TaskState,
 };
@@ -120,6 +120,21 @@ pub struct TransferCounters {
     pub active_connections: Arc<AtomicUsize>,
 }
 
+async fn write_slab(
+    storage: &dyn AsyncStorage,
+    handle: Option<&Arc<std::fs::File>>,
+    dest: &Path,
+    offset: u64,
+    slab: LeasedSlab,
+) -> Result<usize, FetchTrekError> {
+    if let Some(file) = handle {
+        storage.write_positional_handle(file, offset, slab).await
+    } else {
+        storage.write_positional(dest, offset, slab).await
+    }
+    .map_err(FetchTrekError::Storage)
+}
+
 /// Executes concurrent segmented transfers with dynamic work-stealing bisection,
 /// shared by both `DownloadCoordinator` and daemon `TaskController`.
 #[allow(clippy::too_many_arguments)]
@@ -137,13 +152,18 @@ pub async fn execute_segmented_transfer(
     counters: TransferCounters,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<(), FetchTrekError> {
+    let file_handle = storage
+        .open_handle(&dest)
+        .await
+        .map_err(FetchTrekError::Storage)?;
     let initial_cursors = scheduler.cursors();
     let worker_count = num_workers.max(1).min(initial_cursors.len().max(1));
-    let mut worker_handles = Vec::with_capacity(worker_count);
+    let mut worker_set = tokio::task::JoinSet::new();
 
     for worker_idx in 0..worker_count {
         let transport = Arc::clone(&transport);
         let storage = Arc::clone(&storage);
+        let file_handle = file_handle.clone();
         let slab_pool = Arc::clone(&slab_pool);
         let scheduler = Arc::clone(&scheduler);
         let bytes_received = Arc::clone(&counters.bytes_received);
@@ -157,7 +177,7 @@ pub async fn execute_segmented_transfer(
         let context = context.clone();
         let initial_cursor = initial_cursors.get(worker_idx).cloned();
 
-        let handle = tokio::spawn(async move {
+        worker_set.spawn(async move {
             struct ConnectionGuard(Arc<AtomicUsize>);
             impl Drop for ConnectionGuard {
                 fn drop(&mut self) {
@@ -264,10 +284,8 @@ pub async fn execute_segmented_transfer(
                     }
 
                     slab.valid_bytes = n;
-                    storage
-                        .write_positional(&dest, cur_pos, slab)
-                        .await
-                        .map_err(FetchTrekError::Storage)?;
+                    write_slab(storage.as_ref(), file_handle.as_ref(), &dest, cur_pos, slab)
+                        .await?;
 
                     cursor.advance_cursor(n as u64);
                     bytes_committed.fetch_add(n as u64, Ordering::Relaxed);
@@ -276,20 +294,21 @@ pub async fn execute_segmented_transfer(
 
             Ok::<(), FetchTrekError>(())
         });
-
-        worker_handles.push(handle);
     }
 
-    for handle in worker_handles {
-        match handle.await {
+    while let Some(res) = worker_set.join_next().await {
+        match res {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 if !*cancel_rx.borrow() {
+                    // Abort sibling workers and await shutdown so file_handle drops before cleanup.
+                    worker_set.shutdown().await;
                     return Err(e);
                 }
             }
             Err(_) => {
                 if !*cancel_rx.borrow() {
+                    worker_set.shutdown().await;
                     return Err(FetchTrekError::Storage(StorageError::IoFailure));
                 }
             }
@@ -322,6 +341,10 @@ pub async fn execute_single_stream_transfer(
     counters.active_connections.fetch_add(1, Ordering::SeqCst);
     let _guard = ConnectionGuard(Arc::clone(&counters.active_connections));
 
+    let file_handle = storage
+        .open_handle(&dest)
+        .await
+        .map_err(FetchTrekError::Storage)?;
     let mut stream = transport
         .open_stream(url, context)
         .await
@@ -377,10 +400,7 @@ pub async fn execute_single_stream_transfer(
         }
 
         slab.valid_bytes = n;
-        storage
-            .write_positional(&dest, offset, slab)
-            .await
-            .map_err(FetchTrekError::Storage)?;
+        write_slab(storage.as_ref(), file_handle.as_ref(), &dest, offset, slab).await?;
 
         offset += n as u64;
         counters

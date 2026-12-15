@@ -1,5 +1,6 @@
 use std::fs::OpenOptions;
 use std::path::Path;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use fetchtrek_types::StorageError;
@@ -19,6 +20,23 @@ pub trait AsyncStorage: Send + Sync + 'static {
         offset: u64,
         buffer: LeasedSlab,
     ) -> Result<usize, StorageError>;
+    /// Opens a reusable write handle so segmented transfers avoid open/close per chunk.
+    async fn open_handle(
+        &self,
+        destination: &Path,
+    ) -> Result<Option<Arc<std::fs::File>>, StorageError> {
+        let _ = destination;
+        Ok(None)
+    }
+    async fn write_positional_handle(
+        &self,
+        handle: &Arc<std::fs::File>,
+        offset: u64,
+        buffer: LeasedSlab,
+    ) -> Result<usize, StorageError> {
+        let _ = (handle, offset, buffer);
+        Err(StorageError::IoFailure)
+    }
     async fn sync_data(&self, destination: &Path) -> Result<(), StorageError>;
     async fn finalize_file(
         &self,
@@ -64,6 +82,37 @@ impl AsyncStorage for PositionalStorage {
                 .open(&dest)
                 .map_err(map_io_error)?;
 
+            let slice = buffer.valid_slice();
+            write_at_offset(&file, slice, offset).map_err(map_io_error)
+        })
+        .await
+        .map_err(|_| StorageError::IoFailure)?
+    }
+
+    async fn open_handle(
+        &self,
+        destination: &Path,
+    ) -> Result<Option<Arc<std::fs::File>>, StorageError> {
+        let dest = destination.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let file = OpenOptions::new()
+                .write(true)
+                .open(&dest)
+                .map_err(map_io_error)?;
+            Ok(Some(Arc::new(file)))
+        })
+        .await
+        .map_err(|_| StorageError::IoFailure)?
+    }
+
+    async fn write_positional_handle(
+        &self,
+        handle: &Arc<std::fs::File>,
+        offset: u64,
+        buffer: LeasedSlab,
+    ) -> Result<usize, StorageError> {
+        let file = Arc::clone(handle);
+        tokio::task::spawn_blocking(move || {
             let slice = buffer.valid_slice();
             write_at_offset(&file, slice, offset).map_err(map_io_error)
         })

@@ -188,3 +188,83 @@ async fn test_finalize_size_mismatch_fails() {
     let result = storage.finalize_file(&guard.path, 8_000_000).await;
     assert_eq!(result, Err(StorageError::AllocationFailed));
 }
+
+#[tokio::test]
+async fn test_open_handle_concurrent_writes_and_immediate_release() {
+    const TOTAL_BYTES: u64 = 2 * 1024 * 1024;
+    const SEGMENT_BYTES: u64 = 512 * 1024;
+    const NUM_SEGMENTS: usize = 4;
+    const CHUNKS_PER_SEGMENT: usize = (SEGMENT_BYTES as usize) / SLAB_SIZE;
+
+    let storage = Arc::new(PositionalStorage::new());
+    let missing_guard = TempFileGuard::new("missing_handle.bin");
+    assert_eq!(
+        storage
+            .open_handle(&missing_guard.path)
+            .await
+            .map(|h| h.is_some()),
+        Err(StorageError::PathNotFound)
+    );
+
+    let guard = TempFileGuard::new("open_handle_concurrent.bin");
+    let renamed_guard = TempFileGuard::new("open_handle_renamed.bin");
+    let pool = SlabPool::new();
+    storage
+        .allocate_sparse(&guard.path, TOTAL_BYTES)
+        .await
+        .expect("allocate sparse");
+
+    let mut expected = vec![0u8; TOTAL_BYTES as usize];
+    for seg in 0..NUM_SEGMENTS {
+        for chunk in 0..CHUNKS_PER_SEGMENT {
+            let offset = (seg as u64 * SEGMENT_BYTES) + (chunk as u64 * SLAB_SIZE as u64);
+            let pat = ((seg * 37 + chunk * 13) & 0xFF) as u8;
+            for i in 0..SLAB_SIZE {
+                expected[offset as usize + i] = pat ^ (i as u8);
+            }
+        }
+    }
+
+    let handle = storage
+        .open_handle(&guard.path)
+        .await
+        .expect("open_handle succeeds")
+        .expect("PositionalStorage returns OS handle");
+
+    let mut join_handles = Vec::with_capacity(NUM_SEGMENTS);
+    for seg in [3, 1, 2, 0] {
+        let task_storage = Arc::clone(&storage);
+        let task_pool = Arc::clone(&pool);
+        let task_handle = Arc::clone(&handle);
+        join_handles.push(tokio::spawn(async move {
+            for chunk in 0..CHUNKS_PER_SEGMENT {
+                let offset = (seg as u64 * SEGMENT_BYTES) + (chunk as u64 * SLAB_SIZE as u64);
+                let pat = ((seg * 37 + chunk * 13) & 0xFF) as u8;
+                let mut lease = loop {
+                    if let Some(l) = task_pool.acquire() {
+                        break l;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                for (i, b) in lease.as_mut_slice().iter_mut().enumerate().take(SLAB_SIZE) {
+                    *b = pat ^ (i as u8);
+                }
+                lease.valid_bytes = SLAB_SIZE;
+                let written = task_storage
+                    .write_positional_handle(&task_handle, offset, lease)
+                    .await
+                    .expect("write_positional_handle succeeds");
+                assert_eq!(written, SLAB_SIZE);
+            }
+        }));
+    }
+    drop(handle);
+    for j in join_handles {
+        j.await.expect("worker join");
+    }
+
+    // Immediate rename on Windows verifies no open file handle leaked.
+    fs::rename(&guard.path, &renamed_guard.path).expect("rename after drop must succeed");
+    let actual = fs::read(&renamed_guard.path).expect("read renamed");
+    assert_eq!(actual, expected);
+}

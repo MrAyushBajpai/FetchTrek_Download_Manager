@@ -253,3 +253,125 @@ async fn test_abort_cleanly_on_probe_failure() {
         fetchtrek_types::FetchTrekError::Network(NetworkError::AccessDenied)
     ));
 }
+
+#[tokio::test]
+async fn test_segmented_failure_releases_file_handle_and_aborts_siblings() {
+    struct PartialFailTransport {
+        stalled_writers: std::sync::Mutex<Vec<tokio::io::DuplexStream>>,
+    }
+    #[async_trait]
+    impl NetworkTransport for PartialFailTransport {
+        async fn probe(
+            &self,
+            _url: &str,
+            _context: &SessionContext,
+        ) -> Result<ProbeResult, NetworkError> {
+            Ok(ProbeResult {
+                total_bytes: Some(1024 * 1024),
+                supports_ranges: true,
+                etag: None,
+                mime_type: Some("application/octet-stream".into()),
+                suggested_filename: Some("fail_abort.bin".into()),
+            })
+        }
+
+        async fn open_range_stream(
+            &self,
+            _url: &str,
+            range: ByteRange,
+            _context: &SessionContext,
+        ) -> Result<Pin<Box<dyn ByteStream>>, NetworkError> {
+            if range.start == 0 {
+                // Keep sibling stream stalled indefinitely until aborted on sibling error
+                let (writer, reader) = tokio::io::duplex(1024);
+                self.stalled_writers.lock().unwrap().push(writer);
+                Ok(Box::pin(reader))
+            } else {
+                Err(NetworkError::ConnectionReset)
+            }
+        }
+    }
+
+    let storage: Arc<dyn AsyncStorage> = Arc::new(PositionalStorage::new());
+    let slab_pool = SlabPool::new();
+    let coordinator = DownloadCoordinator::new(
+        Arc::new(PartialFailTransport {
+            stalled_writers: std::sync::Mutex::new(Vec::new()),
+        }),
+        storage,
+        Arc::clone(&slab_pool),
+    );
+    let temp_guard = TempFileGuard::new("partial_fail_abort");
+
+    let config = DownloadConfig::new("https://fetchtrek.local/partial_fail.bin", &temp_guard.path)
+        .with_connections(4)
+        .with_min_split_size(64 * 1024);
+    let err = coordinator.download(config).await.unwrap_err();
+
+    assert!(matches!(
+        err,
+        fetchtrek_types::FetchTrekError::Network(NetworkError::ConnectionReset)
+    ));
+    assert_eq!(coordinator.state(), TaskState::FatalError);
+    assert!(
+        !temp_guard.path.exists(),
+        "Sibling workers and cached file handle must be dropped so cleanup succeeds immediately"
+    );
+}
+
+#[tokio::test]
+async fn test_fallback_when_open_handle_returns_none() {
+    struct NoHandleStorage(PositionalStorage);
+
+    #[async_trait]
+    impl AsyncStorage for NoHandleStorage {
+        async fn allocate_sparse(
+            &self,
+            destination: &std::path::Path,
+            total_bytes: u64,
+        ) -> Result<(), fetchtrek_types::StorageError> {
+            self.0.allocate_sparse(destination, total_bytes).await
+        }
+
+        async fn write_positional(
+            &self,
+            destination: &std::path::Path,
+            offset: u64,
+            buffer: fetchtrek_storage::LeasedSlab,
+        ) -> Result<usize, fetchtrek_types::StorageError> {
+            self.0.write_positional(destination, offset, buffer).await
+        }
+
+        async fn sync_data(
+            &self,
+            destination: &std::path::Path,
+        ) -> Result<(), fetchtrek_types::StorageError> {
+            self.0.sync_data(destination).await
+        }
+
+        async fn finalize_file(
+            &self,
+            destination: &std::path::Path,
+            expected_bytes: u64,
+        ) -> Result<(), fetchtrek_types::StorageError> {
+            self.0.finalize_file(destination, expected_bytes).await
+        }
+    }
+
+    let payload: Arc<Vec<u8>> = Arc::new((0..256 * 1024).map(|i| (i & 0xFF) as u8).collect());
+    let coordinator = DownloadCoordinator::new(
+        Arc::new(MockTransport::new_fast(Arc::clone(&payload))),
+        Arc::new(NoHandleStorage(PositionalStorage::new())),
+        SlabPool::new(),
+    );
+    let temp_guard = TempFileGuard::new("no_handle_fallback");
+    let config = DownloadConfig::new("https://fetchtrek.local/fallback.bin", &temp_guard.path)
+        .with_connections(2);
+
+    let summary = coordinator
+        .download(config)
+        .await
+        .expect("fallback download");
+    assert_eq!(summary.total_bytes, payload.len() as u64);
+    assert_eq!(std::fs::read(&temp_guard.path).unwrap(), *payload);
+}
