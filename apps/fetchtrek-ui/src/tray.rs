@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +14,7 @@ static TRAY_CALLBACK: OnceLock<Box<dyn Fn(TrayAction) + Send + Sync>> = OnceLock
 mod windows_impl {
     use super::*;
     use std::ptr;
+    use std::sync::atomic::{AtomicIsize, Ordering};
     use std::thread;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::UI::Shell::{
