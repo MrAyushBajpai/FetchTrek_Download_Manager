@@ -299,23 +299,12 @@ pub struct TaskStore {
     pub tasks: HashMap<i64, TaskModelRecord>,
     pub id_order: Vec<i64>,
     pub slint_model: Rc<VecModel<TaskRowData>>,
+    visible_row_indices: HashMap<i64, usize>,
     pub selected_task_id: Option<i64>,
     pub active_filter: String,
     pub search_query: String,
     pub notifications_enabled: bool,
     last_global_download_speed_bps: Option<u64>,
-}
-
-pub fn find_row_index(slint_model: &VecModel<TaskRowData>, id: i64) -> Option<usize> {
-    let id_str = id.to_string();
-    for i in 0..slint_model.row_count() {
-        if let Some(row) = slint_model.row_data(i) {
-            if row.id == id_str.as_str() {
-                return Some(i);
-            }
-        }
-    }
-    None
 }
 
 impl TaskStore {
@@ -324,6 +313,7 @@ impl TaskStore {
             tasks: HashMap::new(),
             id_order: Vec::new(),
             slint_model,
+            visible_row_indices: HashMap::new(),
             selected_task_id: None,
             active_filter: "all".to_string(),
             search_query: String::new(),
@@ -375,22 +365,28 @@ impl TaskStore {
 
     /// Rebuilds the Slint visible model based on active filters while preserving valid selection.
     pub fn rebuild_slint_model(&mut self, window: &MainWindow) {
-        let mut row_items = Vec::new();
+        let mut row_items = Vec::with_capacity(self.id_order.len());
+        self.visible_row_indices.clear();
+        let mut first_visible_id = None;
         let mut visible_selected = false;
 
         for id in &self.id_order {
             if let Some(record) = self.tasks.get(id) {
                 if self.matches_filter(record) {
+                    if first_visible_id.is_none() {
+                        first_visible_id = Some(*id);
+                    }
                     if self.selected_task_id == Some(*id) {
                         visible_selected = true;
                     }
+                    self.visible_row_indices.insert(*id, row_items.len());
                     row_items.push(record.to_row_data());
                 }
             }
         }
 
         if !visible_selected {
-            self.selected_task_id = row_items.first().and_then(|r| r.id.parse::<i64>().ok());
+            self.selected_task_id = first_visible_id;
         }
 
         self.slint_model.set_vec(row_items);
@@ -531,7 +527,7 @@ impl TaskStore {
     }
 
     pub fn find_row_index_in_model(&self, id: i64) -> Option<usize> {
-        find_row_index(&self.slint_model, id)
+        self.visible_row_indices.get(&id).copied()
     }
 
     pub fn apply_telemetry(&mut self, snapshot: &TelemetrySnapshot, window: &MainWindow) {
@@ -570,11 +566,11 @@ impl TaskStore {
 
                 if old_status != p.status {
                     filter_membership_changed = true;
-                }
-
-                let row_data = record.to_row_data();
-                if let Some(pos) = find_row_index(&self.slint_model, p.task_id) {
-                    self.slint_model.set_row_data(pos, row_data);
+                } else if !filter_membership_changed {
+                    if let Some(&pos) = self.visible_row_indices.get(&p.task_id) {
+                        let row_data = record.to_row_data();
+                        self.slint_model.set_row_data(pos, row_data);
+                    }
                 }
             } else {
                 self.add_or_update_from_progress(p);
@@ -623,10 +619,11 @@ impl TaskStore {
     }
 
     pub fn toggle_selection(&mut self, id: i64, window: &MainWindow) {
+        let visible_pos = self.visible_row_indices.get(&id).copied();
         if let Some(record) = self.tasks.get_mut(&id) {
             record.is_selected = !record.is_selected;
-            let row_data = record.to_row_data();
-            if let Some(pos) = find_row_index(&self.slint_model, id) {
+            if let Some(pos) = visible_pos {
+                let row_data = record.to_row_data();
                 self.slint_model.set_row_data(pos, row_data);
             }
         }
@@ -643,7 +640,7 @@ impl TaskStore {
         }
         let current_idx = self
             .selected_task_id
-            .and_then(|id| find_row_index(&self.slint_model, id));
+            .and_then(|id| self.visible_row_indices.get(&id).copied());
         let next_idx = match current_idx {
             Some(idx) => ((idx as i32 + delta).clamp(0, (count - 1) as i32)) as usize,
             None if delta < 0 => count - 1,

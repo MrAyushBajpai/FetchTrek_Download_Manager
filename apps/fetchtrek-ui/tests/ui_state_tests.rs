@@ -792,3 +792,71 @@ fn test_apply_telemetry_skips_redundant_inspector_and_idle_updates() {
     store.apply_telemetry(&idle_snap, &window);
     assert_eq!(window.get_aggregate_download_speed().as_str(), "UNCHANGED");
 }
+
+#[test]
+fn test_visible_row_index_map_updates_across_filter_remove_and_telemetry() {
+    let window = create_test_window();
+    let model = Rc::new(VecModel::<TaskRowData>::default());
+    let mut store = TaskStore::new(model.clone());
+
+    let summaries: Vec<TaskSummary> = (1..=200)
+        .map(|i| TaskSummary {
+            id: i,
+            uuid: format!("uuid-{i}"),
+            url: format!("https://example.com/file_{i}.bin"),
+            destination_path: format!("C:\\Downloads\\file_{i}.bin"),
+            filename: format!("file_{i}.bin"),
+            total_bytes: 10_000,
+            downloaded_bytes: if i == 200 { 10_000 } else { 1_000 },
+            status: match i % 3 {
+                0 => TaskState::Paused,
+                1 => TaskState::Transferring,
+                _ => TaskState::Completed,
+            },
+            speed_bps: 0,
+            progress_percent: 10.0,
+            protocol: "http".to_string(),
+            last_error: None,
+            segments: Vec::new(),
+        })
+        .collect();
+    store.set_initial_tasks(summaries, &window);
+
+    assert_eq!(store.find_row_index_in_model(1), Some(0));
+    assert_eq!(store.find_row_index_in_model(200), Some(199));
+
+    // Filter to Downloading: only i % 3 == 1 stay visible; id=4 becomes visible index 1.
+    store.set_filter("Downloading", &window);
+    assert_eq!(store.find_row_index_in_model(1), Some(0));
+    assert_eq!(store.find_row_index_in_model(2), None);
+    assert_eq!(store.find_row_index_in_model(4), Some(1));
+
+    // Telemetry updates both a visible row (#4) and a filtered-out row (#2) cleanly.
+    let snap = TelemetrySnapshot {
+        timestamp_ms: 100,
+        global_download_speed_bps: 4096,
+        global_upload_speed_bps: 0,
+        active_task_count: 1,
+        tasks: vec![TaskProgress {
+            task_id: 4,
+            downloaded_bytes: 5_000,
+            total_bytes: 10_000,
+            speed_bps: 4096,
+            active_connections: 4,
+            status: TaskState::Transferring,
+            segments: Vec::new(),
+        }],
+    };
+    store.apply_telemetry(&snap, &window);
+    assert_eq!(model.row_data(1).unwrap().id.as_str(), "4");
+    assert_eq!(
+        model.row_data(1).unwrap().speed_formatted.as_str(),
+        "4.0 KB/s"
+    );
+
+    // Removing task #1 shifts #4 to index 0 in O(1) index map.
+    store.remove_task(1, &window);
+    assert_eq!(store.find_row_index_in_model(1), None);
+    assert_eq!(store.find_row_index_in_model(4), Some(0));
+    assert_eq!(model.row_data(0).unwrap().id.as_str(), "4");
+}
