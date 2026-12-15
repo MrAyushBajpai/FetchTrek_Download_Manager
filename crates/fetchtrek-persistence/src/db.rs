@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS task_headers (
 );
 "#;
 
+const CURRENT_SCHEMA_VERSION: i32 = 2;
+
 #[derive(Debug)]
 pub struct Database {
     conn: Connection,
@@ -64,14 +66,15 @@ impl Database {
             let _ = std::fs::create_dir_all(parent);
         }
 
+        let is_new = !path_ref.exists();
         let conn = Connection::open(path_ref)?;
-        Self::initialize_connection(&conn, false)?;
+        Self::initialize_connection(&conn, false, is_new)?;
         Ok(Self { conn })
     }
 
     pub fn open_in_memory() -> Result<Self, PersistenceError> {
         let conn = Connection::open_in_memory()?;
-        Self::initialize_connection(&conn, true)?;
+        Self::initialize_connection(&conn, true, true)?;
         Ok(Self { conn })
     }
 
@@ -94,7 +97,11 @@ impl Database {
         }
     }
 
-    fn initialize_connection(conn: &Connection, is_memory: bool) -> Result<(), PersistenceError> {
+    fn initialize_connection(
+        conn: &Connection,
+        is_memory: bool,
+        is_new: bool,
+    ) -> Result<(), PersistenceError> {
         if !is_memory {
             let journal_mode: String =
                 conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;
@@ -124,25 +131,33 @@ impl Database {
             });
         }
 
-        // Apply embedded DDL schema migrations idempotently
-        conn.execute_batch(SCHEMA_DDL)
-            .map_err(|e| PersistenceError::Migration(e.to_string()))?;
+        let user_version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        if user_version < CURRENT_SCHEMA_VERSION {
+            // Apply embedded DDL schema migrations idempotently
+            conn.execute_batch(SCHEMA_DDL)
+                .map_err(|e| PersistenceError::Migration(e.to_string()))?;
 
-        // Migrate pre-existing tasks tables missing newly added metadata columns
-        let existing_cols: Vec<String> = {
-            let mut stmt = conn.prepare("PRAGMA table_info(tasks);")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        if !existing_cols.iter().any(|c| c == "supports_ranges") {
-            conn.execute(
-                "ALTER TABLE tasks ADD COLUMN supports_ranges INTEGER NOT NULL DEFAULT 1;",
-                [],
-            )
-            .map_err(|e| PersistenceError::Migration(e.to_string()))?;
-        }
-        if !existing_cols.iter().any(|c| c == "last_error") {
-            conn.execute("ALTER TABLE tasks ADD COLUMN last_error TEXT;", [])
+            // Migrate pre-existing tasks tables missing newly added metadata columns
+            if !is_new {
+                let existing_cols: Vec<String> = {
+                    let mut stmt = conn.prepare("PRAGMA table_info(tasks);")?;
+                    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                if !existing_cols.iter().any(|c| c == "supports_ranges") {
+                    conn.execute(
+                        "ALTER TABLE tasks ADD COLUMN supports_ranges INTEGER NOT NULL DEFAULT 1;",
+                        [],
+                    )
+                    .map_err(|e| PersistenceError::Migration(e.to_string()))?;
+                }
+                if !existing_cols.iter().any(|c| c == "last_error") {
+                    conn.execute("ALTER TABLE tasks ADD COLUMN last_error TEXT;", [])
+                        .map_err(|e| PersistenceError::Migration(e.to_string()))?;
+                }
+            }
+
+            conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))
                 .map_err(|e| PersistenceError::Migration(e.to_string()))?;
         }
 

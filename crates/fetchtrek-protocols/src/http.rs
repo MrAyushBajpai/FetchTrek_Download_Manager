@@ -1,4 +1,5 @@
 use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use fetchtrek_core::{ByteStream, NetworkTransport, ProbeResult, SessionContext};
@@ -13,7 +14,7 @@ use tokio_util::io::StreamReader;
 
 #[derive(Clone, Debug)]
 pub struct HttpTransport {
-    client: Client,
+    client: Arc<OnceLock<Client>>,
 }
 
 impl Default for HttpTransport {
@@ -24,12 +25,26 @@ impl Default for HttpTransport {
 
 impl HttpTransport {
     pub fn new() -> Self {
-        let client = Client::builder().build().unwrap_or_else(|_| Client::new());
-        Self { client }
+        Self {
+            client: Arc::new(OnceLock::new()),
+        }
     }
 
     pub fn with_client(client: Client) -> Self {
-        Self { client }
+        let lock = OnceLock::new();
+        let _ = lock.set(client);
+        Self {
+            client: Arc::new(lock),
+        }
+    }
+
+    pub fn is_client_initialized(&self) -> bool {
+        self.client.get().is_some()
+    }
+
+    fn client(&self) -> &Client {
+        self.client
+            .get_or_init(|| Client::builder().build().unwrap_or_else(|_| Client::new()))
     }
 }
 
@@ -40,7 +55,7 @@ impl NetworkTransport for HttpTransport {
         url: &str,
         context: &SessionContext,
     ) -> Result<ProbeResult, NetworkError> {
-        let req = self.client.head(url);
+        let req = self.client().head(url);
         let req = apply_context(req, context);
 
         let resp = match req.send().await {
@@ -50,7 +65,7 @@ impl NetworkTransport for HttpTransport {
 
         // Fallback to GET bytes=0-0 on 405 Method Not Allowed
         let resp = if resp.status() == StatusCode::METHOD_NOT_ALLOWED {
-            let get_req = self.client.get(url).header(RANGE, "bytes=0-0");
+            let get_req = self.client().get(url).header(RANGE, "bytes=0-0");
             let get_req = apply_context(get_req, context);
             match get_req.send().await {
                 Ok(r) => r,
@@ -118,7 +133,7 @@ impl NetworkTransport for HttpTransport {
         context: &SessionContext,
     ) -> Result<Pin<Box<dyn ByteStream>>, NetworkError> {
         let range_header = format!("bytes={}-{}", range.start, range.end);
-        let mut req = self.client.get(url).header(RANGE, range_header);
+        let mut req = self.client().get(url).header(RANGE, range_header);
 
         if let Some(ref etag) = context.etag {
             let formatted_etag = if etag.starts_with('"') || etag.starts_with("W/\"") {
@@ -209,7 +224,7 @@ impl NetworkTransport for HttpTransport {
         url: &str,
         context: &SessionContext,
     ) -> Result<Pin<Box<dyn ByteStream>>, NetworkError> {
-        let req = self.client.get(url);
+        let req = self.client().get(url);
         let req = apply_context(req, context);
 
         let resp = match req.send().await {

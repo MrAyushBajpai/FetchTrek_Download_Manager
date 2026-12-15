@@ -215,5 +215,61 @@ fn test_idempotent_reopen() {
         assert_eq!(count, 1, "Existing records must be preserved across reopen");
         db2.quick_check()
             .expect("quick check after reopen must succeed");
+        let version: i32 = db2
+            .connection()
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .expect("query user_version");
+        assert_eq!(version, 2);
     }
+}
+
+#[test]
+fn test_legacy_tasks_table_migrates_metadata_columns() {
+    let temp = TempDbGuard::new("legacy_migrate");
+
+    // Seed a legacy v0 schema without supports_ranges / last_error
+    {
+        let raw = fetchtrek_persistence::rusqlite::Connection::open(&temp.path).unwrap();
+        raw.execute_batch(
+            "CREATE TABLE tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                uuid TEXT NOT NULL UNIQUE,
+                url TEXT NOT NULL,
+                destination_path TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                status INTEGER NOT NULL DEFAULT 0,
+                priority INTEGER NOT NULL DEFAULT 1,
+                etag TEXT,
+                last_modified TEXT,
+                mime_type TEXT,
+                expected_checksum TEXT,
+                vault_cred_id TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                completed_at INTEGER
+            );",
+        )
+        .unwrap();
+    }
+
+    let db = Database::open(&temp.path).expect("opening legacy schema must migrate cleanly");
+    let cols: Vec<String> = db
+        .connection()
+        .prepare("PRAGMA table_info(tasks);")
+        .unwrap()
+        .query_map([], |r| r.get(1))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(cols.iter().any(|c| c == "supports_ranges"));
+    assert!(cols.iter().any(|c| c == "last_error"));
+
+    let version: i32 = db
+        .connection()
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
 }

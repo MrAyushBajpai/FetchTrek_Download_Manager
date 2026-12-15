@@ -164,6 +164,10 @@ async fn test_terminal_mapping_for_416() {
 async fn test_probe_fallback_on_405() {
     let (base_url, _shutdown) = start_mock_server().await;
     let transport = HttpTransport::new();
+    assert!(
+        !transport.is_client_initialized(),
+        "HttpTransport::new() must defer reqwest client setup until first request"
+    );
     let ctx = SessionContext::new();
 
     let url = format!("{}/fallback-405", base_url);
@@ -172,6 +176,7 @@ async fn test_probe_fallback_on_405() {
         .await
         .expect("probe should succeed via GET fallback");
 
+    assert!(transport.is_client_initialized());
     assert_eq!(probe.total_bytes, Some(2048));
     assert!(probe.supports_ranges);
 }
