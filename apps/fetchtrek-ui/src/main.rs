@@ -135,9 +135,6 @@ fn apply_ui_settings(win: &MainWindow, settings: &config::UserSettingsData) {
         .set_theme_mode(settings.theme_mode);
     win.global::<DesignTokens>()
         .set_reduce_motion(settings.reduce_motion);
-    let limit_mb = settings.global_speed_limit_mb.max(0);
-    win.set_active_speed_limit_mb(limit_mb);
-    win.set_is_throttled(limit_mb > 0);
     win.set_table_column_widths(to_slint_column_widths(&settings.column_widths));
 }
 
@@ -484,28 +481,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 with_store_mut(|st| {
                     st.deselect_all(&win);
                 });
-            }
-        });
-    }
-
-    // Header Speed Limiter Toggle
-    {
-        let weak_win = main_window.as_weak();
-        let cmd_tx = bridge.command_tx.clone();
-        main_window.on_toggle_speed_limiter(move || {
-            if let Some(win) = weak_win.upgrade() {
-                if win.get_is_throttled() {
-                    let limit_mb = if win.get_active_speed_limit_mb() > 0 {
-                        win.get_active_speed_limit_mb()
-                    } else {
-                        5
-                    };
-                    win.set_active_speed_limit_mb(limit_mb);
-                    let _ =
-                        cmd_tx.try_send(UiCommand::SetSpeedLimit((limit_mb as u64) * 1024 * 1024));
-                } else {
-                    let _ = cmd_tx.try_send(UiCommand::SetSpeedLimit(0));
-                }
             }
         });
     }

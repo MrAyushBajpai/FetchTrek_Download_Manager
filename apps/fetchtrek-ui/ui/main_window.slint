@@ -36,8 +36,6 @@ export component MainWindow inherits Window {
     in property <string> aggregate_download_speed: "0.0 MB/s";
     in property <string> aggregate_upload_speed: "0.0 MB/s";
     in property <string> daemon_status: "Connecting...";
-    in-out property <bool> is_throttled: false;
-    in-out property <int> active_speed_limit_mb: 0;
 
     in-out property <bool> is_inspector_expanded: true;
     in-out property <InspectorDetails> inspector_details;
@@ -60,7 +58,6 @@ export component MainWindow inherits Window {
     callback add_download_clicked();
     callback resume_all_clicked();
     callback pause_all_clicked();
-    callback toggle_speed_limiter();
     callback settings_clicked();
     callback search_query_changed(string);
     callback filter_category_selected(string);
@@ -144,12 +141,9 @@ export component MainWindow inherits Window {
 
         header_bar := HeaderBar {
             search_text <=> root.search_query;
-            is_throttled <=> root.is_throttled;
-            active_speed_limit_mb: root.active_speed_limit_mb;
             add_download_clicked => { root.add_download_clicked(); }
             resume_all_clicked => { root.resume_all_clicked(); }
             pause_all_clicked => { root.pause_all_clicked(); }
-            toggle_speed_limiter => { root.toggle_speed_limiter(); }
             settings_clicked => { root.settings_clicked(); }
             search_query_changed(query) => { root.search_query_changed(query); }
         }

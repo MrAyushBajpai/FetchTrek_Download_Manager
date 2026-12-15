@@ -83,15 +83,12 @@ export component HeaderBar inherits Rectangle {
     background: DesignTokens.surface-sidebar;
 
     in-out property <string> search_text: "";
-    in-out property <bool> is_throttled: false;
-    in property <int> active_speed_limit_mb: 0;
 
     callback add_download_clicked();
     callback resume_all_clicked();
     callback pause_all_clicked();
     callback settings_clicked();
     callback search_query_changed(string);
-    callback toggle_speed_limiter();
 
     public function focus-search() {
         search_input.focus();
@@ -292,77 +289,6 @@ export component HeaderBar inherits Rectangle {
                     icon: "pause";
                     text: "Pause All";
                     clicked => { root.pause_all_clicked(); }
-                }
-
-                // Speed Limiter Toggle (explicit text + icon, never color-only)
-                Rectangle {
-                    height: 34px;
-                    border-radius: 7px;
-                    border-width: 1px;
-                    border-color: throttle_focus.has-focus ? DesignTokens.border-focus :
-                                  root.is_throttled ? DesignTokens.status-amber.with-alpha(0.55) :
-                                  throttle_touch.has-hover ? DesignTokens.border-control : DesignTokens.border-hairline;
-                    background: root.is_throttled ? DesignTokens.status-amber.with-alpha(DesignTokens.is_light ? 0.12 : 0.16) :
-                                throttle_touch.pressed ? DesignTokens.surface-inset :
-                                throttle_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
-
-                    if throttle_focus.has-focus : Rectangle {
-                        x: -2px;
-                        y: -2px;
-                        width: parent.width + 4px;
-                        height: parent.height + 4px;
-                        border-radius: 9px;
-                        border-width: 2px;
-                        border-color: DesignTokens.border-focus;
-                    }
-
-                    throttle_focus := FocusScope {
-                        accessible-role: button;
-                        accessible-label: root.is_throttled ? "Speed limit enabled" : "Speed limit unlimited";
-                        accessible-action-default => {
-                            root.is_throttled = !root.is_throttled;
-                            root.toggle_speed_limiter();
-                        }
-                        key-pressed(event) => {
-                            if event.text == Key.Return || event.text == " " {
-                                root.is_throttled = !root.is_throttled;
-                                root.toggle_speed_limiter();
-                                return accept;
-                            }
-                            reject
-                        }
-                        throttle_touch := TouchArea {
-                            clicked => {
-                                root.is_throttled = !root.is_throttled;
-                                root.toggle_speed_limiter();
-                            }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 11px;
-                        spacing: 6px;
-                        alignment: center;
-
-                        VerticalLayout {
-                            alignment: center;
-                            VectorIcon {
-                                name: "lightning";
-                                icon_color: root.is_throttled ? DesignTokens.status-amber : DesignTokens.text-secondary;
-                                icon_size: 13px;
-                            }
-                        }
-
-                        Text {
-                            text: root.is_throttled ? ("Limit: " + (root.active_speed_limit_mb > 0 ? root.active_speed_limit_mb : 5) + " MB/s") : "Unlimited";
-                            font-size: 12px;
-                            font-family: DesignTokens.font-sans;
-                            font-weight: 600;
-                            color: root.is_throttled ? DesignTokens.status-amber : DesignTokens.text-primary;
-                            vertical-alignment: center;
-                        }
-                    }
                 }
 
                 // Preferences & Settings Button
