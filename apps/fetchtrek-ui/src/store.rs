@@ -303,6 +303,7 @@ pub struct TaskStore {
     pub active_filter: String,
     pub search_query: String,
     pub notifications_enabled: bool,
+    last_global_download_speed_bps: Option<u64>,
 }
 
 pub fn find_row_index(slint_model: &VecModel<TaskRowData>, id: i64) -> Option<usize> {
@@ -327,6 +328,7 @@ impl TaskStore {
             active_filter: "all".to_string(),
             search_query: String::new(),
             notifications_enabled: true,
+            last_global_download_speed_bps: None,
         }
     }
 
@@ -501,7 +503,21 @@ impl TaskStore {
             self.selected_task_id = self.id_order.first().copied();
         }
 
+        if !self.tasks.values().any(|t| t.status.is_active()) {
+            self.set_aggregate_speed(0, window);
+        }
+
         self.rebuild_slint_model(window);
+    }
+
+    fn set_aggregate_speed(&mut self, bps: u64, window: &MainWindow) {
+        if self.last_global_download_speed_bps != Some(bps) {
+            if self.last_global_download_speed_bps.is_none() {
+                window.set_aggregate_upload_speed(SharedString::from("0.0 B/s"));
+            }
+            window.set_aggregate_download_speed(SharedString::from(format_speed(bps)));
+            self.last_global_download_speed_bps = Some(bps);
+        }
     }
 
     pub fn add_task(&mut self, record: TaskModelRecord, window: &MainWindow) {
@@ -519,9 +535,20 @@ impl TaskStore {
     }
 
     pub fn apply_telemetry(&mut self, snapshot: &TelemetrySnapshot, window: &MainWindow) {
+        if snapshot.tasks.is_empty()
+            && snapshot.global_download_speed_bps == 0
+            && self.last_global_download_speed_bps == Some(0)
+        {
+            return;
+        }
+
         let mut filter_membership_changed = false;
+        let mut selected_touched = false;
 
         for p in &snapshot.tasks {
+            if self.selected_task_id == Some(p.task_id) {
+                selected_touched = true;
+            }
             if let Some(record) = self.tasks.get_mut(&p.task_id) {
                 let old_status = record.status;
                 if p.total_bytes > 0 {
@@ -555,15 +582,11 @@ impl TaskStore {
             }
         }
 
-        window.set_aggregate_download_speed(SharedString::from(format_speed(
-            snapshot.global_download_speed_bps,
-        )));
-        window.set_aggregate_upload_speed(SharedString::from("0.0 B/s"));
+        self.set_aggregate_speed(snapshot.global_download_speed_bps, window);
 
         if filter_membership_changed {
             self.rebuild_slint_model(window);
-        } else {
-            self.refresh_counts(window);
+        } else if selected_touched {
             self.update_inspector(window);
         }
     }

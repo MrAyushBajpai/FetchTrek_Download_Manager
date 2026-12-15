@@ -442,6 +442,7 @@ pub struct TaskController {
     pub default_download_dir: Arc<std::sync::RwLock<PathBuf>>,
     pub transition_locks: Arc<tokio::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
     pub simulate_rename_failure: Arc<AtomicBool>,
+    pub session_notify: Arc<tokio::sync::Notify>,
 }
 
 impl TaskController {
@@ -470,6 +471,7 @@ impl TaskController {
             default_download_dir: Arc::new(std::sync::RwLock::new(default_download_dir)),
             transition_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             simulate_rename_failure: Arc::new(AtomicBool::new(false)),
+            session_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -833,6 +835,7 @@ impl TaskController {
                 };
 
                 sessions.insert(task_id, session);
+                self_clone.session_notify.notify_one();
                 return Ok(());
             }
 
@@ -864,6 +867,7 @@ impl TaskController {
                 };
 
                 sessions.insert(task_id, session);
+                self_clone.session_notify.notify_one();
                 return Ok(());
             }
 
@@ -1267,6 +1271,7 @@ impl TaskController {
 
             http_sessions.insert(task_id, session);
             drop(http_sessions);
+            self_clone.session_notify.notify_one();
 
             Ok(())
         })

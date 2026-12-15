@@ -715,3 +715,80 @@ fn test_real_segments_and_last_error_inspector_projection() {
     store.apply_telemetry(&resumed_snap, &window);
     assert_eq!(window.get_inspector_details().last_error.as_str(), "");
 }
+
+#[test]
+fn test_apply_telemetry_skips_redundant_inspector_and_idle_updates() {
+    let window = create_test_window();
+    let model = Rc::new(VecModel::<TaskRowData>::default());
+    let mut store = TaskStore::new(model.clone());
+
+    let mut active_task = TaskModelRecord::new(
+        1,
+        "active.iso".to_string(),
+        "https://example.com/active.iso".to_string(),
+        "C:\\Downloads\\active.iso".to_string(),
+    );
+    active_task.status = TaskState::Transferring;
+    active_task.total_bytes = 10_000;
+    store.add_task(active_task, &window);
+
+    let mut paused_task = TaskModelRecord::new(
+        2,
+        "paused.iso".to_string(),
+        "https://example.com/paused.iso".to_string(),
+        "C:\\Downloads\\paused.iso".to_string(),
+    );
+    paused_task.status = TaskState::Paused;
+    paused_task.total_bytes = 5_000;
+    store.add_task(paused_task, &window);
+
+    // Focus paused task #2 so active telemetry for task #1 should not repaint inspector or counts.
+    store.focus_task(2, &window);
+    window.set_count_all(-999);
+    let mut sentinel_details = window.get_inspector_details();
+    sentinel_details.speed_formatted = "SENTINEL".into();
+    window.set_inspector_details(sentinel_details);
+
+    let active_snap = TelemetrySnapshot {
+        timestamp_ms: 100,
+        global_download_speed_bps: 2048,
+        global_upload_speed_bps: 0,
+        active_task_count: 1,
+        tasks: vec![TaskProgress {
+            task_id: 1,
+            downloaded_bytes: 5_000,
+            total_bytes: 10_000,
+            speed_bps: 2048,
+            active_connections: 2,
+            status: TaskState::Transferring,
+            segments: Vec::new(),
+        }],
+    };
+    store.apply_telemetry(&active_snap, &window);
+
+    assert_eq!(
+        model.row_data(0).unwrap().speed_formatted.as_str(),
+        "2.0 KB/s"
+    );
+    assert_eq!(window.get_aggregate_download_speed().as_str(), "2.0 KB/s");
+    assert_eq!(window.get_count_all(), -999);
+    assert_eq!(
+        window.get_inspector_details().speed_formatted.as_str(),
+        "SENTINEL"
+    );
+
+    // Idle transition updates aggregate speed once; repeated idle snapshots are no-ops.
+    let idle_snap = TelemetrySnapshot {
+        timestamp_ms: 200,
+        global_download_speed_bps: 0,
+        global_upload_speed_bps: 0,
+        active_task_count: 0,
+        tasks: Vec::new(),
+    };
+    store.apply_telemetry(&idle_snap, &window);
+    assert_eq!(window.get_aggregate_download_speed().as_str(), "--");
+
+    window.set_aggregate_download_speed("UNCHANGED".into());
+    store.apply_telemetry(&idle_snap, &window);
+    assert_eq!(window.get_aggregate_download_speed().as_str(), "UNCHANGED");
+}

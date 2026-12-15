@@ -897,3 +897,124 @@ async fn test_ipc_shutdown_notifies_and_default_download_dir_resolves() {
 
     engine.shutdown().await.expect("daemon shutdown failed");
 }
+
+#[tokio::test]
+async fn test_idle_daemon_suppresses_telemetry_until_active_and_emits_idle_transition() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let temp_dir = TempDirGuard::new("idle_telemetry_suppression");
+    let unique_endpoint = endpoint_with_name(&format!(
+        "ft_idle_tele_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    let config = DaemonConfig::new(&temp_dir.path).with_endpoint(&unique_endpoint);
+    let engine = DaemonEngine::start(config)
+        .await
+        .expect("DaemonEngine::start failed");
+    let mut client = IpcClient::connect(&unique_endpoint)
+        .await
+        .expect("IpcClient::connect failed");
+
+    // Phase 1: Idle daemon must emit 0 telemetry frames over 350ms (> 3x 10 Hz period).
+    let idle_read = tokio::time::timeout(Duration::from_millis(350), client.read_frame()).await;
+    assert!(
+        idle_read.is_err(),
+        "Idle daemon should emit zero telemetry frames, got {:?}",
+        idle_read
+    );
+
+    // Phase 2: Start an active transfer spanning >200ms so telemetry wakes, streams, then returns idle.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let port = listener.local_addr().unwrap().port();
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        let body = vec![0xABu8; 32 * 1024];
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                Ok((mut socket, _)) = listener.accept() => {
+                    let data = body.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        if req_str.starts_with("HEAD ") {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        } else {
+                            let resp = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-{}/{}\r\nConnection: close\r\n\r\n",
+                                data.len(),
+                                data.len() - 1,
+                                data.len()
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                            // Hold stream open for 220ms before sending body so >= 1 active tick fires.
+                            tokio::time::sleep(Duration::from_millis(220)).await;
+                            let _ = socket.write_all(&data).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let dest = temp_dir.path.join("idle_tele.bin");
+    let resp = send_ipc_request(
+        &mut client,
+        &IpcRequest::AddTask {
+            url: format!("http://127.0.0.1:{port}/idle_tele.bin"),
+            destination_path: Some(dest.to_string_lossy().into_owned()),
+            filename: Some("idle_tele.bin".into()),
+            connections: Some(1),
+            headers: None,
+            cookies: None,
+            user_agent: None,
+            referer: None,
+        },
+        77,
+    )
+    .await;
+    assert!(matches!(resp, IpcResponse::TaskCreated { .. }));
+
+    let mut saw_active = false;
+    let mut idle_transition_count = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(350), client.read_frame()).await {
+            Ok(Ok(frame)) if frame.header.message_type == MessageType::Event.as_u8() => {
+                let snap = fetchtrek_ipc::decode_telemetry(&frame).expect("decode telemetry");
+                if snap.active_task_count > 0 {
+                    saw_active = true;
+                } else {
+                    idle_transition_count += 1;
+                }
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => panic!("unexpected IPC read error: {e}"),
+            Err(_) => {
+                if saw_active && idle_transition_count >= 1 {
+                    break;
+                }
+            }
+        }
+    }
+
+    assert!(saw_active, "Active transfer must wake telemetry emitter");
+    assert_eq!(
+        idle_transition_count, 1,
+        "Daemon must emit exactly 1 transition-to-idle snapshot then return to 0 Hz"
+    );
+
+    let _ = stop_tx.send(());
+    engine.shutdown().await.expect("daemon shutdown failed");
+}

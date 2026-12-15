@@ -185,7 +185,7 @@ impl DaemonEngine {
             telemetry_handle: Mutex::new(None),
         });
 
-        // 8. Spawn 10 Hz Telemetry broadcast emitter
+        // 8. Spawn 10 Hz Telemetry broadcast emitter (parks at 0 Hz when no sessions are active)
         let telemetry_controller = Arc::clone(&engine.controller);
         let mut telemetry_shutdown_rx = shutdown_tx.subscribe();
         let telemetry_tx_clone = telemetry_tx.clone();
@@ -194,27 +194,42 @@ impl DaemonEngine {
             let mut interval =
                 tokio::time::interval(std::time::Duration::from_millis(TELEMETRY_INTERVAL_MS));
             let mut broadcaster = TelemetryBroadcaster::new();
+            let mut was_active = false;
 
             loop {
-                tokio::select! {
-                    _ = telemetry_shutdown_rx.recv() => {
-                        break;
-                    }
-                    _ = interval.tick() => {
-                        let now_ms = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64;
-
-                        if broadcaster.should_emit(now_ms) {
-                            if let Ok(snapshot) = telemetry_controller.collect_telemetry().await {
-                                if let Ok(frame) = encode_telemetry(&snapshot) {
-                                    let _ = telemetry_tx_clone.send(frame);
-                                }
-                            }
+                if !was_active {
+                    tokio::select! {
+                        _ = telemetry_shutdown_rx.recv() => break,
+                        _ = telemetry_controller.session_notify.notified() => {
+                            interval.reset();
                         }
                     }
+                } else {
+                    tokio::select! {
+                        _ = telemetry_shutdown_rx.recv() => break,
+                        _ = interval.tick() => {}
+                    }
                 }
+
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+
+                let is_active = if telemetry_tx_clone.receiver_count() == 0 {
+                    !telemetry_controller.active_sessions.read().await.is_empty()
+                } else if let Ok(snapshot) = telemetry_controller.collect_telemetry().await {
+                    let active = snapshot.active_task_count > 0;
+                    if (active && broadcaster.should_emit(now_ms)) || (!active && was_active) {
+                        if let Ok(frame) = encode_telemetry(&snapshot) {
+                            let _ = telemetry_tx_clone.send(frame);
+                        }
+                    }
+                    active
+                } else {
+                    was_active
+                };
+                was_active = is_active;
             }
         });
 
