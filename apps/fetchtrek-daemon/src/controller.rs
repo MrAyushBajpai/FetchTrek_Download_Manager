@@ -972,6 +972,8 @@ impl TaskController {
                     let mut interval =
                         tokio::time::interval(tokio::time::Duration::from_millis(1000));
                     let mut last_received = progress_received.load(Ordering::Acquire);
+                    let mut last_checkpointed_committed =
+                        progress_committed.load(Ordering::Acquire);
                     let mut last_saved_seg_count = progress_scheduler
                         .as_ref()
                         .map(|s| s.active_cursor_count())
@@ -996,16 +998,23 @@ impl TaskController {
                                 } else {
                                     cur_committed
                                 };
+                                let bytes_changed = cur_committed != last_checkpointed_committed;
 
                                 if let Some(ref sched) = progress_scheduler {
+                                    let cur_count = sched.active_cursor_count();
+                                    let count_changed = cur_count > last_saved_seg_count;
+                                    if !bytes_changed && !count_changed {
+                                        continue;
+                                    }
+
                                     let live_cursors = sched.cursors();
                                     if let Ok(mut guard) = progress_session_cursors.write() {
                                         *guard = live_cursors.clone();
                                     }
 
-                                    let cur_count = live_cursors.len();
-                                    if cur_count > last_saved_seg_count {
-                                        last_saved_seg_count = cur_count;
+                                    let updated_count = live_cursors.len();
+                                    if updated_count > last_saved_seg_count {
+                                        last_saved_seg_count = updated_count;
                                         let expanded: Vec<TaskSegmentRecord> = live_cursors
                                             .iter()
                                             .enumerate()
@@ -1017,12 +1026,16 @@ impl TaskController {
                                                 )
                                             })
                                             .collect();
-                                        let _ = progress_controller
+                                        if progress_controller
                                             .run_db(move |db| {
                                                 db.save_segments(task_id, &expanded)?;
                                                 db.checkpoint_progress(task_id, clamped_committed, &[])
                                             })
-                                            .await;
+                                            .await
+                                            .is_ok()
+                                        {
+                                            last_checkpointed_committed = cur_committed;
+                                        }
                                     } else {
                                         let checkpoints: Vec<SegmentCheckpoint> = live_cursors
                                             .iter()
@@ -1038,7 +1051,7 @@ impl TaskController {
                                                 )
                                             })
                                             .collect();
-                                        let _ = progress_controller
+                                        if progress_controller
                                             .run_db(move |db| {
                                                 db.checkpoint_progress(
                                                     task_id,
@@ -1046,14 +1059,21 @@ impl TaskController {
                                                     &checkpoints,
                                                 )
                                             })
-                                            .await;
+                                            .await
+                                            .is_ok()
+                                        {
+                                            last_checkpointed_committed = cur_committed;
+                                        }
                                     }
-                                } else {
-                                    let _ = progress_controller
+                                } else if bytes_changed
+                                    && progress_controller
                                         .run_db(move |db| {
                                             db.checkpoint_progress(task_id, clamped_committed, &[])
                                         })
-                                        .await;
+                                        .await
+                                        .is_ok()
+                                {
+                                    last_checkpointed_committed = cur_committed;
                                 }
                             }
                         }

@@ -517,13 +517,14 @@ async fn dispatch_ipc_frame(engine: &DaemonEngine, frame: &IpcFrame) -> IpcFrame
             let res = engine
                 .controller
                 .run_db(move |db| {
-                    let tasks = db.list_tasks(status_filter)?;
-                    let mut summaries = Vec::with_capacity(tasks.len());
-                    for t in tasks {
-                        let segs = db.get_segments(t.id).unwrap_or_default();
-                        let progress_segs = segments_to_progress(t.total_bytes, &segs);
-                        summaries.push(task_record_to_summary(t, progress_segs));
-                    }
+                    let rows = db.list_tasks_with_segments(status_filter)?;
+                    let summaries = rows
+                        .into_iter()
+                        .map(|(t, segs)| {
+                            let progress_segs = segments_to_progress(t.total_bytes, &segs);
+                            task_record_to_summary(t, progress_segs)
+                        })
+                        .collect();
                     Ok(summaries)
                 })
                 .await;

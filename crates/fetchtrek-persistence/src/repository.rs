@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fetchtrek_types::TaskState;
@@ -245,7 +246,7 @@ impl Database {
 
     pub fn get_task_by_id(&self, id: i64) -> Result<Option<TaskRecord>, PersistenceError> {
         let sql = format!("SELECT {TASK_SELECT_COLS} FROM tasks WHERE id = ?1");
-        let mut stmt = self.connection().prepare(&sql)?;
+        let mut stmt = self.connection().prepare_cached(&sql)?;
 
         let mut rows = stmt.query([id])?;
         if let Some(row) = rows.next()? {
@@ -257,7 +258,7 @@ impl Database {
 
     pub fn get_task_by_uuid(&self, uuid: &str) -> Result<Option<TaskRecord>, PersistenceError> {
         let sql = format!("SELECT {TASK_SELECT_COLS} FROM tasks WHERE uuid = ?1");
-        let mut stmt = self.connection().prepare(&sql)?;
+        let mut stmt = self.connection().prepare_cached(&sql)?;
 
         let mut rows = stmt.query([uuid])?;
         if let Some(row) = rows.next()? {
@@ -277,7 +278,7 @@ impl Database {
             let sql = format!(
                 "SELECT {TASK_SELECT_COLS} FROM tasks WHERE status = ?1 ORDER BY priority DESC, created_at ASC"
             );
-            let mut stmt = self.connection().prepare(&sql)?;
+            let mut stmt = self.connection().prepare_cached(&sql)?;
 
             let rows = stmt.query_map([status.as_u8() as i32], map_task_row)?;
             for r in rows {
@@ -287,7 +288,7 @@ impl Database {
             let sql = format!(
                 "SELECT {TASK_SELECT_COLS} FROM tasks ORDER BY priority DESC, created_at ASC"
             );
-            let mut stmt = self.connection().prepare(&sql)?;
+            let mut stmt = self.connection().prepare_cached(&sql)?;
 
             let rows = stmt.query_map([], map_task_row)?;
             for r in rows {
@@ -373,7 +374,7 @@ impl Database {
             .execute_batch("SAVEPOINT save_headers_sp;")?;
 
         let res = (|| -> Result<(), PersistenceError> {
-            let mut stmt = self.connection().prepare(
+            let mut stmt = self.connection().prepare_cached(
                 "INSERT OR REPLACE INTO task_headers (task_id, header_name, header_value) VALUES (?1, ?2, ?3)",
             )?;
             for (name, value) in headers {
@@ -398,7 +399,7 @@ impl Database {
     }
 
     pub fn get_headers(&self, task_id: i64) -> Result<Vec<(String, String)>, PersistenceError> {
-        let mut stmt = self.connection().prepare(
+        let mut stmt = self.connection().prepare_cached(
             "SELECT header_name, header_value FROM task_headers WHERE task_id = ?1 ORDER BY header_name ASC",
         )?;
 
@@ -419,7 +420,7 @@ impl Database {
             .execute_batch("SAVEPOINT save_segments_sp;")?;
 
         let res = (|| -> Result<(), PersistenceError> {
-            let mut stmt = self.connection().prepare(
+            let mut stmt = self.connection().prepare_cached(
                 "INSERT OR REPLACE INTO task_segments (
                     task_id, segment_index, range_start, range_end, current_cursor, status, worker_id, verified_intervals
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -461,33 +462,57 @@ impl Database {
              FROM task_segments WHERE task_id = ?1 ORDER BY segment_index ASC",
         )?;
 
-        let rows = stmt.query_map([task_id], |row| {
-            let task_id: i64 = row.get(0)?;
-            let segment_index: i32 = row.get(1)?;
-            let range_start: i64 = row.get(2)?;
-            let range_end: i64 = row.get(3)?;
-            let current_cursor: i64 = row.get(4)?;
-            let status: i32 = row.get(5)?;
-            let worker_id: Option<i32> = row.get(6)?;
-            let verified_intervals: Option<IntervalSet> = row.get(7)?;
-
-            Ok(TaskSegmentRecord {
-                task_id,
-                segment_index: segment_index as u32,
-                range_start: range_start as u64,
-                range_end: range_end as u64,
-                current_cursor: current_cursor as u64,
-                status: status as u32,
-                worker_id: worker_id.map(|w| w as u32),
-                verified_intervals: verified_intervals.unwrap_or_default(),
-            })
-        })?;
-
+        let rows = stmt.query_map([task_id], map_segment_row)?;
         let mut segments = Vec::new();
         for r in rows {
             segments.push(r?);
         }
         Ok(segments)
+    }
+
+    /// Loads matching tasks and all of their segments in two queries (avoids N+1 queries on list RPC).
+    pub fn list_tasks_with_segments(
+        &self,
+        filter_status: Option<TaskState>,
+    ) -> Result<Vec<(TaskRecord, Vec<TaskSegmentRecord>)>, PersistenceError> {
+        let tasks = self.list_tasks(filter_status)?;
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut grouped: HashMap<i64, Vec<TaskSegmentRecord>> = HashMap::new();
+        if let Some(status) = filter_status {
+            let mut stmt = self.connection().prepare_cached(
+                "SELECT s.task_id, s.segment_index, s.range_start, s.range_end, s.current_cursor, s.status, s.worker_id, s.verified_intervals
+                 FROM task_segments s
+                 INNER JOIN tasks t ON t.id = s.task_id
+                 WHERE t.status = ?1
+                 ORDER BY s.task_id ASC, s.segment_index ASC",
+            )?;
+            let rows = stmt.query_map([status.as_u8() as i32], map_segment_row)?;
+            for row in rows {
+                let seg = row?;
+                grouped.entry(seg.task_id).or_default().push(seg);
+            }
+        } else {
+            let mut stmt = self.connection().prepare_cached(
+                "SELECT task_id, segment_index, range_start, range_end, current_cursor, status, worker_id, verified_intervals
+                 FROM task_segments ORDER BY task_id ASC, segment_index ASC",
+            )?;
+            let rows = stmt.query_map([], map_segment_row)?;
+            for row in rows {
+                let seg = row?;
+                grouped.entry(seg.task_id).or_default().push(seg);
+            }
+        }
+
+        Ok(tasks
+            .into_iter()
+            .map(|t| {
+                let segs = grouped.remove(&t.id).unwrap_or_default();
+                (t, segs)
+            })
+            .collect())
     }
 
     pub fn checkpoint_progress(
@@ -496,19 +521,35 @@ impl Database {
         downloaded_bytes: u64,
         segments: &[SegmentCheckpoint],
     ) -> Result<(), PersistenceError> {
-        self.connection()
-            .execute_batch("SAVEPOINT checkpoint_sp;")?;
-
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
 
-        let res = (|| -> Result<(), PersistenceError> {
-            let rows_affected = self.connection().execute(
+        if segments.is_empty() {
+            let mut task_stmt = self.connection().prepare_cached(
                 "UPDATE tasks SET downloaded_bytes = ?1, updated_at = ?2 WHERE id = ?3",
-                rusqlite::params![downloaded_bytes as i64, now, task_id],
             )?;
+            let rows_affected =
+                task_stmt.execute(rusqlite::params![downloaded_bytes as i64, now, task_id])?;
+            if rows_affected == 0 {
+                return Err(PersistenceError::Corruption(format!(
+                    "Task with id {} not found for checkpoint",
+                    task_id
+                )));
+            }
+            return Ok(());
+        }
+
+        self.connection()
+            .execute_batch("SAVEPOINT checkpoint_sp;")?;
+
+        let res = (|| -> Result<(), PersistenceError> {
+            let mut task_stmt = self.connection().prepare_cached(
+                "UPDATE tasks SET downloaded_bytes = ?1, updated_at = ?2 WHERE id = ?3",
+            )?;
+            let rows_affected =
+                task_stmt.execute(rusqlite::params![downloaded_bytes as i64, now, task_id])?;
 
             if rows_affected == 0 {
                 return Err(PersistenceError::Corruption(format!(
@@ -517,7 +558,7 @@ impl Database {
                 )));
             }
 
-            let mut stmt = self.connection().prepare(
+            let mut stmt = self.connection().prepare_cached(
                 "UPDATE task_segments 
                  SET current_cursor = ?1, status = ?2, verified_intervals = ?3 
                  WHERE task_id = ?4 AND segment_index = ?5",
@@ -557,6 +598,28 @@ impl Database {
             }
         }
     }
+}
+
+fn map_segment_row(row: &Row<'_>) -> rusqlite::Result<TaskSegmentRecord> {
+    let task_id: i64 = row.get(0)?;
+    let segment_index: i32 = row.get(1)?;
+    let range_start: i64 = row.get(2)?;
+    let range_end: i64 = row.get(3)?;
+    let current_cursor: i64 = row.get(4)?;
+    let status: i32 = row.get(5)?;
+    let worker_id: Option<i32> = row.get(6)?;
+    let verified_intervals: Option<IntervalSet> = row.get(7)?;
+
+    Ok(TaskSegmentRecord {
+        task_id,
+        segment_index: segment_index as u32,
+        range_start: range_start as u64,
+        range_end: range_end as u64,
+        current_cursor: current_cursor as u64,
+        status: status as u32,
+        worker_id: worker_id.map(|w| w as u32),
+        verified_intervals: verified_intervals.unwrap_or_default(),
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -618,6 +681,13 @@ impl<'a> TaskRepository<'a> {
 
     pub fn get_segments(&self, task_id: i64) -> Result<Vec<TaskSegmentRecord>, PersistenceError> {
         self.db.get_segments(task_id)
+    }
+
+    pub fn list_tasks_with_segments(
+        &self,
+        filter_status: Option<TaskState>,
+    ) -> Result<Vec<(TaskRecord, Vec<TaskSegmentRecord>)>, PersistenceError> {
+        self.db.list_tasks_with_segments(filter_status)
     }
 
     pub fn checkpoint_progress(

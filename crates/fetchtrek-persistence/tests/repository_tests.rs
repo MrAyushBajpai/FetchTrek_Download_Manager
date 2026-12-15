@@ -326,3 +326,90 @@ fn test_micro_transaction_latency_gate() {
     }
     assert_eq!(final_task.downloaded_bytes, expected_bytes_per_seg * 4);
 }
+
+#[test]
+fn test_list_tasks_with_segments_groups_and_filters_accurately() {
+    let db = Database::open_in_memory().expect("in-memory db");
+    assert!(db.list_tasks_with_segments(None).unwrap().is_empty());
+
+    let mut t1 = NewTask::new("u-1", "https://a/1", "/tmp/1", "1", "https", 300);
+    t1.status = TaskState::Paused;
+    t1.priority = 1;
+    let id1 = db.create_task(&t1).unwrap();
+    db.save_segments(
+        id1,
+        &[
+            TaskSegmentRecord::new(id1, 0, 0, 99, 50, 0),
+            TaskSegmentRecord::new(id1, 1, 100, 199, 100, 0),
+            TaskSegmentRecord::new(id1, 2, 200, 299, 250, 0),
+        ],
+    )
+    .unwrap();
+
+    let mut t2 = NewTask::new("u-2", "https://a/2", "/tmp/2", "2", "https", 100);
+    t2.status = TaskState::Completed;
+    t2.priority = 5;
+    let id2 = db.create_task(&t2).unwrap();
+
+    let mut t3 = NewTask::new("u-3", "https://a/3", "/tmp/3", "3", "https", 200);
+    t3.status = TaskState::Paused;
+    t3.priority = 10;
+    let id3 = db.create_task(&t3).unwrap();
+    db.save_segments(
+        id3,
+        &[
+            TaskSegmentRecord::new(id3, 1, 100, 199, 120, 0),
+            TaskSegmentRecord::new(id3, 0, 0, 99, 90, 0),
+        ],
+    )
+    .unwrap();
+
+    let all = db.list_tasks_with_segments(None).unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].0.id, id3);
+    assert_eq!(
+        all[0].1.iter().map(|s| s.segment_index).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert_eq!(all[1].0.id, id2);
+    assert!(all[1].1.is_empty());
+    assert_eq!(all[2].0.id, id1);
+    assert_eq!(all[2].1.len(), 3);
+
+    let paused = db
+        .list_tasks_with_segments(Some(TaskState::Paused))
+        .unwrap();
+    assert_eq!(paused.len(), 2);
+    assert_eq!(paused[0].0.id, id3);
+    assert_eq!(paused[0].1.len(), 2);
+    assert_eq!(paused[1].0.id, id1);
+    assert_eq!(paused[1].1.len(), 3);
+}
+
+#[test]
+fn test_checkpoint_progress_empty_segments_and_missing_task() {
+    let db = Database::open_in_memory().expect("in-memory db");
+    let id = db
+        .create_task(&NewTask::new(
+            "u-empty-ckpt",
+            "https://a/x",
+            "/tmp/x",
+            "x",
+            "https",
+            100_000,
+        ))
+        .unwrap();
+    db.save_segments(id, &[TaskSegmentRecord::new(id, 0, 0, 99_999, 0, 1)])
+        .unwrap();
+
+    db.checkpoint_progress(id, 42_000, &[]).unwrap();
+    assert!(db.connection().is_autocommit());
+    assert_eq!(
+        db.get_task_by_id(id).unwrap().unwrap().downloaded_bytes,
+        42_000
+    );
+    assert_eq!(db.get_segments(id).unwrap().len(), 1);
+
+    let missing = db.checkpoint_progress(999_999, 100, &[]);
+    assert!(matches!(missing, Err(PersistenceError::Corruption(_))));
+}
