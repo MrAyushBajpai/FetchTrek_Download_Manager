@@ -8,7 +8,9 @@ use fetchtrek_ui::clipboard::{
 };
 use fetchtrek_ui::config::{parse_urls_from_text, resolve_destination_file_path, UserSettingsData};
 use fetchtrek_ui::ipc_bridge::{detect_missing_active_tasks, should_refresh_on_response};
-use fetchtrek_ui::store::{format_eta, infer_protocol, TaskModelRecord, TaskStore};
+use fetchtrek_ui::store::{
+    extract_file_type, format_eta, infer_protocol, TaskModelRecord, TaskStore,
+};
 use fetchtrek_ui::{DesignTokens, MainWindow, TaskDisplayStatus, TaskRowData};
 use slint::{ComponentHandle, Model, VecModel};
 
@@ -579,4 +581,27 @@ fn test_user_settings_deserializes_legacy_without_reduce_motion() {
             bytes_per_sec: 1_048_576
         }
     ));
+}
+
+#[test]
+fn test_extract_file_type_whitelist_and_misc_fallback() {
+    for (name, expected) in [
+        ("ubuntu-24.04.iso", "ISO"),
+        ("track.mp3", "MP3"),
+        ("clip.MP4", "MP4"),
+        ("manual.pdf", "PDF"),
+        ("setup.exe", "EXE"),
+        ("bundle.7z", "7Z"),
+        ("archive.tar.xz", "XZ"),
+        ("webfonts.woff2", "WOFF2"),
+        ("debian.torrent", "TORR"),
+        ("README", "MISC"),
+        ("weird.", "MISC"),
+        ("data.unknownext99", "MISC"),
+        ("temp.qzx", "MISC"),
+    ] {
+        let tag = extract_file_type(name);
+        assert_eq!(tag, expected, "unexpected tag for {name}");
+        assert!(tag.len() <= 5, "badge exceeds 5 chars for {name}: {tag}");
+    }
 }

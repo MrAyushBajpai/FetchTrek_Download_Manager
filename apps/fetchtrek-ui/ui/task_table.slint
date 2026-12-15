@@ -167,25 +167,23 @@ component TaskTableRow inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 Rectangle {
-                    min-width: 36px;
+                    width: 52px;
                     height: 22px;
                     border-radius: 4px;
                     background: DesignTokens.surface-inset;
                     border-width: 1px;
                     border-color: DesignTokens.border-hairline;
 
-                    HorizontalLayout {
-                        padding-left: 5px;
-                        padding-right: 5px;
-                        alignment: center;
-                        Text {
-                            text: root.data.file_type;
-                            font-size: 11px;
-                            font-family: DesignTokens.font-mono;
-                            font-weight: 700;
-                            color: DesignTokens.text-secondary;
-                            vertical-alignment: center;
-                        }
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: root.data.file_type;
+                        font-size: 11px;
+                        font-family: DesignTokens.font-mono;
+                        font-weight: 700;
+                        color: DesignTokens.text-secondary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
                     }
                 }
             }

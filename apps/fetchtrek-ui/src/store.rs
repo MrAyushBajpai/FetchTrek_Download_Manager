@@ -79,12 +79,39 @@ pub fn format_eta(total_bytes: u64, downloaded_bytes: u64, speed_bps: u64) -> St
     }
 }
 
+const COMMON_FILE_TYPES: &[&str] = &[
+    // Archives & Disk Images
+    "ZIP", "RAR", "7Z", "TAR", "GZ", "TGZ", "XZ", "TXZ", "ZST", "BZ2", "LZ4", "CAB", "ISO", "IMG",
+    "DMG", "VHD", "VHDX", "VMDK", "OVA", // Installers & Executables
+    "EXE", "MSI", "MSIX", "APPX", "PKG", "DEB", "RPM", "APK", "AAB", "IPA", "DLL", "SO",
+    // Audio
+    "MP3", "WAV", "FLAC", "AAC", "M4A", "OGG", "OPUS", "WMA", "ALAC", "AIFF", "MID", "MIDI",
+    // Video & Streaming
+    "MP4", "MKV", "MOV", "AVI", "WEBM", "M4V", "FLV", "WMV", "MPEG", "MPG", "TS", "M3U8", "MPD",
+    "SRT", "VTT", "ASS", // Images & Design
+    "PNG", "JPG", "JPEG", "WEBP", "GIF", "SVG", "ICO", "BMP", "TIFF", "TIF", "AVIF", "HEIC", "PSD",
+    "RAW", "FIG", "AI", "EPS", // Documents & Ebooks
+    "PDF", "DOC", "DOCX", "XLS", "XLSX", "PPT", "PPTX", "CSV", "TSV", "TXT", "MD", "RTF", "ODT",
+    "ODS", "ODP", "EPUB", "MOBI", "AZW3", "DJVU", // Fonts & Web / Data / Binary
+    "TTF", "OTF", "WOFF", "WOFF2", "JSON", "XML", "YAML", "YML", "TOML", "INI", "CONF", "LOG",
+    "SQL", "DB", "BIN", "DAT", "WASM", "HTML", "HTM", "CSS", "JS", "MJS", "JSX", "TSX", "PY", "RS",
+    "GO", "JAVA", "C", "CPP", "H", "SH", "PS1", "BAT",
+];
+
+/// Returns a short (<= 5 char) uppercase badge tag for common file types, or "MISC" otherwise.
 pub fn extract_file_type(filename: &str) -> String {
-    filename
-        .rsplit('.')
-        .next()
-        .map(|ext| ext.to_ascii_uppercase())
-        .unwrap_or_else(|| "FILE".to_string())
+    let Some((_, raw_ext)) = filename.trim().rsplit_once('.') else {
+        return "MISC".to_string();
+    };
+    let ext = raw_ext.trim().to_ascii_uppercase();
+    if ext == "TORRENT" {
+        return "TORR".to_string();
+    }
+    if ext.len() <= 5 && COMMON_FILE_TYPES.contains(&ext.as_str()) {
+        ext
+    } else {
+        "MISC".to_string()
+    }
 }
 
 pub fn map_task_state_to_display(state: TaskState) -> TaskDisplayStatus {

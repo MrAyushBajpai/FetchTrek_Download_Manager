@@ -28,6 +28,7 @@ export component StatusPill inherits Rectangle {
                                            root.status == TaskDisplayStatus.Paused ? "pause" :
                                            root.status == TaskDisplayStatus.Completed ? "check" : "alert";
 
+    width: 108px;
     height: 24px;
     border-radius: 6px;
     border-width: 1px;
@@ -38,8 +39,10 @@ export component StatusPill inherits Rectangle {
     accessible-label: "Status: " + root.label_text;
 
     HorizontalLayout {
+        width: parent.width;
+        height: parent.height;
         padding-left: 8px;
-        padding-right: 9px;
+        padding-right: 8px;
         spacing: 5px;
         alignment: center;
 
