@@ -110,15 +110,14 @@ pub struct RecoveredTask {
 
 impl Database {
     pub fn recover_interrupted_tasks(&self) -> Result<Vec<RecoveredTask>, PersistenceError> {
-        // Step 1: Ensure WAL replay completed without corruption
-        self.quick_check()?;
+        let dirty_wal = self.has_dirty_wal();
 
         // Wrap full recovery in one outer savepoint so all updates commit in a single WAL transaction.
         self.connection()
             .execute_batch("SAVEPOINT recover_all_sp;")?;
 
         let res = (|| -> Result<Vec<RecoveredTask>, PersistenceError> {
-            // Step 2: Query all active / interrupted tasks at process boot
+            // Query interrupted tasks via idx_tasks_status_priority before deciding on PRAGMA quick_check.
             let sql = format!(
                 "SELECT {} FROM tasks WHERE status IN (1, 2, 3, 5, 6) ORDER BY priority DESC, created_at ASC",
                 crate::repository::TASK_SELECT_COLS
@@ -130,6 +129,14 @@ impl Database {
                     .collect::<Result<Vec<_>, _>>()?;
                 rows
             };
+
+            if tasks.is_empty() && !dirty_wal {
+                return Ok(Vec::new());
+            }
+
+            // Verify B-tree integrity only when crash signs exist (interrupted tasks or non-empty WAL).
+            self.quick_check()?;
+            self.clear_dirty_wal();
 
             if tasks.is_empty() {
                 return Ok(Vec::new());
@@ -218,5 +225,76 @@ impl Database {
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NewTask;
+
+    #[test]
+    fn test_dirty_wal_flag_tracks_uncheckpointed_reopen_and_clears() {
+        let mut db_path = std::env::temp_dir();
+        let unique = format!(
+            "fetchtrek_dirty_wal_unit_{}_{}.sqlite3",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        db_path.push(&unique);
+
+        let cleanup_paths = [
+            db_path.clone(),
+            PathBuf::from(format!("{}-wal", db_path.display())),
+            PathBuf::from(format!("{}-shm", db_path.display())),
+        ];
+        struct Guard([PathBuf; 3]);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let _guard = Guard(cleanup_paths);
+
+        // Fresh DB opens without dirty WAL.
+        let db1 = Database::open(&db_path).expect("open db1");
+        assert!(!db1.has_dirty_wal());
+
+        // Commit a completed task with autocheckpoint disabled so -wal stays non-empty while open.
+        db1.connection()
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        let mut completed = NewTask::new(
+            "uuid-dirty-wal-check",
+            "https://example.com/done.bin",
+            "/var/tmp/done.bin",
+            "done.bin",
+            "https",
+            1024,
+        );
+        completed.status = TaskState::Completed;
+        db1.create_task(&completed).unwrap();
+
+        // Opening a second connection while -wal has uncheckpointed frames sets has_dirty_wal().
+        let db2 = Database::open(&db_path).expect("open db2");
+        assert!(db2.has_dirty_wal());
+        assert!(db2.recover_interrupted_tasks().unwrap().is_empty());
+        assert!(!db2.has_dirty_wal());
+        drop(db2);
+
+        // Explicit truncate checkpoint leaves reopening clean (has_dirty_wal() == false).
+        db1.connection()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(db1);
+
+        let db3 = Database::open(&db_path).expect("open db3");
+        assert!(!db3.has_dirty_wal());
+        assert!(db3.recover_interrupted_tasks().unwrap().is_empty());
     }
 }

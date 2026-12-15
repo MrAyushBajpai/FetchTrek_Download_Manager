@@ -425,3 +425,54 @@ fn test_recovery_atomic_savepoint_and_empty_noop() {
         TaskState::Active
     );
 }
+
+#[test]
+fn test_clean_recovery_scales_with_completed_history() {
+    let temp = TempDbGuard::new("recovery_clean_history");
+    {
+        let db = Database::open(&temp.path).expect("open db failed");
+        db.connection().execute_batch("BEGIN IMMEDIATE;").unwrap();
+        for i in 0..2_500 {
+            let mut task = NewTask::new(
+                format!("uuid-hist-{i}"),
+                format!("https://cdn.example.com/hist_{i}.dat"),
+                format!("/var/tmp/hist_{i}.dat"),
+                format!("hist_{i}.dat"),
+                "https",
+                1_048_576,
+            );
+            task.status = TaskState::Completed;
+            task.downloaded_bytes = 1_048_576;
+            let id = db.create_task(&task).unwrap();
+            let segs = [
+                TaskSegmentRecord::new(id, 0, 0, 524_287, 524_288, 3),
+                TaskSegmentRecord::new(id, 1, 524_288, 1_048_575, 1_048_576, 3),
+            ];
+            db.save_segments(id, &segs).unwrap();
+        }
+        db.connection()
+            .execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+
+    let reopened = Database::open(&temp.path).expect("reopen clean history db");
+    let start = Instant::now();
+    let recovered = reopened.recover_interrupted_tasks().unwrap();
+    let clean_recovery_elapsed = start.elapsed();
+
+    let qc_start = Instant::now();
+    reopened.quick_check().unwrap();
+    let quick_check_elapsed = qc_start.elapsed();
+
+    println!(
+        "Clean 2,500-task recovery took {:?} vs full PRAGMA quick_check {:?}",
+        clean_recovery_elapsed, quick_check_elapsed
+    );
+
+    assert!(recovered.is_empty());
+    assert!(
+        clean_recovery_elapsed < Duration::from_millis(10),
+        "Clean recovery on 2,500 completed tasks must stay O(1) (< 10ms), took {:?}",
+        clean_recovery_elapsed
+    );
+}

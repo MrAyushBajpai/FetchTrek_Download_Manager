@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::Connection;
 
@@ -57,6 +58,15 @@ const CURRENT_SCHEMA_VERSION: i32 = 2;
 #[derive(Debug)]
 pub struct Database {
     conn: Connection,
+    dirty_wal_on_open: AtomicBool,
+}
+
+fn has_non_empty_wal(db_path: &Path) -> bool {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    std::fs::metadata(Path::new(&wal_os))
+        .map(|m| m.len() > 0)
+        .unwrap_or(false)
 }
 
 impl Database {
@@ -67,15 +77,30 @@ impl Database {
         }
 
         let is_new = !path_ref.exists();
+        let dirty_wal = !is_new && has_non_empty_wal(path_ref);
         let conn = Connection::open(path_ref)?;
         Self::initialize_connection(&conn, false, is_new)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            dirty_wal_on_open: AtomicBool::new(dirty_wal),
+        })
     }
 
     pub fn open_in_memory() -> Result<Self, PersistenceError> {
         let conn = Connection::open_in_memory()?;
         Self::initialize_connection(&conn, true, true)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            dirty_wal_on_open: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn has_dirty_wal(&self) -> bool {
+        self.dirty_wal_on_open.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn clear_dirty_wal(&self) {
+        self.dirty_wal_on_open.store(false, Ordering::Release);
     }
 
     pub fn connection(&self) -> &Connection {
