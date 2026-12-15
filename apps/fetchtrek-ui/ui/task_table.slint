@@ -17,6 +17,88 @@ export struct TaskRowData {
     is_selected: bool,
 }
 
+export struct TableColumnWidths {
+    size: length,
+    progress: length,
+    status: length,
+    speed: length,
+    eta: length,
+    actions: length,
+}
+
+component HeaderCell inherits Rectangle {
+    in property <string> label;
+    height: 100%;
+    clip: true;
+
+    Text {
+        x: 10px;
+        width: max(0px, parent.width - 20px);
+        height: parent.height;
+        text: root.label;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.5px;
+        color: DesignTokens.text-muted;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component ColumnDivider inherits Rectangle {
+    in property <length> boundary_x;
+    in property <bool> is_dragging: false;
+    callback drag_started();
+    callback drag_moved(length);
+    callback drag_ended();
+    callback double_clicked();
+
+    private property <length> start_abs_x: 0px;
+    private property <bool> dragging_self: false;
+
+    x: root.boundary_x - 5px;
+    y: 0px;
+    width: 11px;
+    height: 100%;
+    background: transparent;
+
+    Rectangle {
+        x: (root.is_dragging || div_touch.has-hover) ? 4px : 5px;
+        y: (root.is_dragging || div_touch.has-hover) ? 0px : 8px;
+        width: (root.is_dragging || div_touch.has-hover) ? 2px : 1px;
+        height: (root.is_dragging || div_touch.has-hover) ? parent.height : parent.height - 16px;
+        background: (root.is_dragging || div_touch.has-hover) ? DesignTokens.primary-blue : DesignTokens.border-control.with-alpha(0.75);
+    }
+
+    div_touch := TouchArea {
+        mouse-cursor: col-resize;
+
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                root.start_abs_x = root.boundary_x + self.mouse-x;
+                root.dragging_self = true;
+                root.drag_started();
+            } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                if root.dragging_self {
+                    root.dragging_self = false;
+                    root.drag_ended();
+                }
+            }
+        }
+
+        moved => {
+            if self.pressed && root.dragging_self {
+                root.drag_moved((root.boundary_x + self.mouse-x) - root.start_abs_x);
+            }
+        }
+
+        double-clicked => {
+            root.double_clicked();
+        }
+    }
+}
+
 component RowActionButton inherits Rectangle {
     in property <string> icon_name;
     in property <color> icon_color: DesignTokens.text-secondary;
@@ -63,6 +145,15 @@ component RowActionButton inherits Rectangle {
 component TaskTableRow inherits Rectangle {
     in property <TaskRowData> data;
     in property <bool> is_focused_row: false;
+    in property <length> filename_width: 280px;
+    in property <TableColumnWidths> col_widths: {
+        size: 92px,
+        progress: 188px,
+        status: 128px,
+        speed: 96px,
+        eta: 92px,
+        actions: 128px,
+    };
     callback row_focused();
     callback checkbox_toggled();
     callback toggle_pause_resume();
@@ -108,13 +199,17 @@ component TaskTableRow inherits Rectangle {
     }
 
     HorizontalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
         padding-left: 12px;
-        padding-right: 12px;
-        spacing: 8px;
+        padding-right: 0px;
+        spacing: 0px;
 
-        // 1. Batch Selection Checkbox (38px comfortable hit target)
+        // 1. Batch Selection Checkbox Gutter (36px)
         Rectangle {
-            width: 38px;
+            width: 36px;
             height: parent.height;
 
             check_focus := FocusScope {
@@ -158,169 +253,213 @@ component TaskTableRow inherits Rectangle {
             }
         }
 
-        // 2. Filename & File Type Badge
-        HorizontalLayout {
-            horizontal-stretch: 1.0;
-            min-width: 210px;
-            spacing: 10px;
+        // 2. Filename & Fixed Filetype Badge (exact shared width with header)
+        Rectangle {
+            width: root.filename_width;
+            height: parent.height;
+            clip: true;
 
-            VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    width: 52px;
-                    height: 22px;
-                    border-radius: 4px;
-                    background: DesignTokens.surface-inset;
-                    border-width: 1px;
-                    border-color: DesignTokens.border-hairline;
+            HorizontalLayout {
+                width: parent.width;
+                height: parent.height;
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 10px;
 
-                    Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: root.data.file_type;
-                        font-size: 11px;
-                        font-family: DesignTokens.font-mono;
-                        font-weight: 700;
-                        color: DesignTokens.text-secondary;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 52px;
+                        height: 22px;
+                        border-radius: 4px;
+                        background: DesignTokens.surface-inset;
+                        border-width: 1px;
+                        border-color: DesignTokens.border-hairline;
+
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: root.data.file_type;
+                            font-size: 11px;
+                            font-family: DesignTokens.font-mono;
+                            font-weight: 700;
+                            color: DesignTokens.text-secondary;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
                     }
                 }
-            }
 
-            Text {
-                text: root.data.filename;
-                font-size: 13px;
-                font-family: DesignTokens.font-sans;
-                font-weight: 600;
-                color: DesignTokens.text-primary;
-                overflow: elide;
-                vertical-alignment: center;
+                Text {
+                    horizontal-stretch: 1.0;
+                    text: root.data.filename;
+                    font-size: 13px;
+                    font-family: DesignTokens.font-sans;
+                    font-weight: 600;
+                    color: DesignTokens.text-primary;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
             }
         }
 
-        // 3. Total Size (92px, right-aligned)
+        // 3. Total Size (Explorer Details left-aligned under SIZE header)
         Rectangle {
-            width: 92px;
+            width: root.col_widths.size;
+            height: parent.height;
+            clip: true;
 
             Text {
+                x: 10px;
+                width: max(0px, parent.width - 20px);
+                height: parent.height;
                 text: root.data.total_size_formatted;
                 font-size: 12px;
                 font-family: DesignTokens.font-mono;
                 color: DesignTokens.text-secondary;
-                horizontal-alignment: end;
+                horizontal-alignment: left;
                 vertical-alignment: center;
+                overflow: elide;
             }
         }
 
-        // 4. Progress Bar & Percent (204px)
-        HorizontalLayout {
-            width: 204px;
-            spacing: 10px;
-
-            VerticalLayout {
-                horizontal-stretch: 1.0;
-                alignment: center;
-                SmoothProgressBar {
-                    progress: root.data.progress;
-                    is-paused: root.data.status == TaskDisplayStatus.Paused;
-                    is-failed: root.data.status == TaskDisplayStatus.Failed;
-                    fill-color: root.data.status == TaskDisplayStatus.Completed ? DesignTokens.status-green :
-                                root.data.status == TaskDisplayStatus.Paused ? DesignTokens.status-yellow :
-                                root.data.status == TaskDisplayStatus.Failed ? DesignTokens.status-red :
-                                DesignTokens.accent-fill;
-                }
-            }
-
-            Text {
-                width: 50px;
-                text: root.data.progress_percent_formatted;
-                font-size: 12px;
-                font-family: DesignTokens.font-mono;
-                color: DesignTokens.text-primary;
-                horizontal-alignment: end;
-                vertical-alignment: center;
-            }
-        }
-
-        // 5. Status Pill (132px, centered)
-        HorizontalLayout {
-            width: 132px;
-            alignment: center;
-
-            VerticalLayout {
-                alignment: center;
-                StatusPill {
-                    status: root.data.status;
-                }
-            }
-        }
-
-        // 6. Speed (96px, right-aligned)
+        // 4. Progress Bar & Percent
         Rectangle {
-            width: 96px;
+            width: root.col_widths.progress;
+            height: parent.height;
+            clip: true;
+
+            HorizontalLayout {
+                width: parent.width;
+                height: parent.height;
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 8px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1.0;
+                    alignment: center;
+                    SmoothProgressBar {
+                        progress: root.data.progress;
+                        is-paused: root.data.status == TaskDisplayStatus.Paused;
+                        is-failed: root.data.status == TaskDisplayStatus.Failed;
+                        fill-color: root.data.status == TaskDisplayStatus.Completed ? DesignTokens.status-green :
+                                    root.data.status == TaskDisplayStatus.Paused ? DesignTokens.status-yellow :
+                                    root.data.status == TaskDisplayStatus.Failed ? DesignTokens.status-red :
+                                    DesignTokens.accent-fill;
+                    }
+                }
+
+                Text {
+                    width: 46px;
+                    text: root.data.progress_percent_formatted;
+                    font-size: 12px;
+                    font-family: DesignTokens.font-mono;
+                    color: DesignTokens.text-primary;
+                    horizontal-alignment: end;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // 5. Status Pill (uniform width, left-aligned cleanly under STATUS header)
+        Rectangle {
+            width: root.col_widths.status;
+            height: parent.height;
+            clip: true;
+
+            StatusPill {
+                x: 10px;
+                y: (parent.height - self.height) / 2;
+                status: root.data.status;
+            }
+        }
+
+        // 6. Speed (left-aligned cleanly under SPEED header)
+        Rectangle {
+            width: root.col_widths.speed;
+            height: parent.height;
+            clip: true;
 
             Text {
+                x: 10px;
+                width: max(0px, parent.width - 20px);
+                height: parent.height;
                 text: root.data.speed_formatted;
                 font-size: 12px;
                 font-family: DesignTokens.font-mono;
                 color: root.data.speed_formatted == "--" ? DesignTokens.text-muted : DesignTokens.primary-blue;
-                horizontal-alignment: end;
+                horizontal-alignment: left;
                 vertical-alignment: center;
+                overflow: elide;
             }
         }
 
-        // 7. ETA (84px, right-aligned)
+        // 7. ETA (left-aligned cleanly under ETA header)
         Rectangle {
-            width: 84px;
+            width: root.col_widths.eta;
+            height: parent.height;
+            clip: true;
 
             Text {
+                x: 10px;
+                width: max(0px, parent.width - 20px);
+                height: parent.height;
                 text: root.data.eta_formatted;
                 font-size: 12px;
                 font-family: DesignTokens.font-mono;
                 color: root.data.eta_formatted == "--:--:--" ? DesignTokens.text-muted : DesignTokens.text-secondary;
-                horizontal-alignment: end;
+                horizontal-alignment: left;
                 vertical-alignment: center;
+                overflow: elide;
             }
         }
 
-        // 8. Row Actions (104px, fixed 3-slot alignment across all statuses)
-        HorizontalLayout {
-            width: 104px;
-            alignment: center;
-            spacing: 4px;
+        // 8. Row Actions (left-aligned 3-slot bar under ACTIONS header)
+        Rectangle {
+            width: root.col_widths.actions;
+            height: parent.height;
+            clip: true;
 
-            if root.data.status != TaskDisplayStatus.Completed : RowActionButton {
-                icon_name: root.data.status == TaskDisplayStatus.Downloading ? "pause" :
-                           root.data.status == TaskDisplayStatus.Failed ? "retry" : "play";
-                icon_color: root.data.status == TaskDisplayStatus.Downloading ? DesignTokens.status-yellow :
-                            root.data.status == TaskDisplayStatus.Failed ? DesignTokens.status-red :
-                            DesignTokens.primary-blue;
-                a11y-label: root.data.status == TaskDisplayStatus.Downloading ? ("Pause " + root.data.filename) :
-                            root.data.status == TaskDisplayStatus.Failed ? ("Retry " + root.data.filename) :
-                            ("Resume " + root.data.filename);
-                clicked => { root.toggle_pause_resume(); }
-            }
+            HorizontalLayout {
+                x: 8px;
+                width: max(0px, parent.width - 16px);
+                height: parent.height;
+                alignment: start;
+                spacing: 4px;
 
-            if root.data.status == TaskDisplayStatus.Completed : Rectangle {
-                width: 30px;
-                height: 30px;
-                background: transparent;
-            }
+                if root.data.status != TaskDisplayStatus.Completed : RowActionButton {
+                    icon_name: root.data.status == TaskDisplayStatus.Downloading ? "pause" :
+                               root.data.status == TaskDisplayStatus.Failed ? "retry" : "play";
+                    icon_color: root.data.status == TaskDisplayStatus.Downloading ? DesignTokens.status-yellow :
+                                root.data.status == TaskDisplayStatus.Failed ? DesignTokens.status-red :
+                                DesignTokens.primary-blue;
+                    a11y-label: root.data.status == TaskDisplayStatus.Downloading ? ("Pause " + root.data.filename) :
+                                root.data.status == TaskDisplayStatus.Failed ? ("Retry " + root.data.filename) :
+                                ("Resume " + root.data.filename);
+                    clicked => { root.toggle_pause_resume(); }
+                }
 
-            RowActionButton {
-                icon_name: "folder";
-                icon_color: DesignTokens.text-secondary;
-                a11y-label: "Reveal " + root.data.filename + " in folder";
-                clicked => { root.open_folder(); }
-            }
+                if root.data.status == TaskDisplayStatus.Completed : Rectangle {
+                    width: 30px;
+                    height: 30px;
+                    background: transparent;
+                }
 
-            RowActionButton {
-                icon_name: "trash";
-                icon_color: DesignTokens.text-muted;
-                is-danger: true;
-                a11y-label: "Remove " + root.data.filename;
-                clicked => { root.delete_clicked(); }
+                RowActionButton {
+                    icon_name: "folder";
+                    icon_color: DesignTokens.text-secondary;
+                    a11y-label: "Reveal " + root.data.filename + " in folder";
+                    clicked => { root.open_folder(); }
+                }
+
+                RowActionButton {
+                    icon_name: "trash";
+                    icon_color: DesignTokens.text-muted;
+                    is-danger: true;
+                    a11y-label: "Remove " + root.data.filename;
+                    clicked => { root.delete_clicked(); }
+                }
             }
         }
     }
@@ -328,6 +467,14 @@ component TaskTableRow inherits Rectangle {
 
 export component TaskTable inherits Rectangle {
     in-out property <[TaskRowData]> tasks;
+    in-out property <TableColumnWidths> column_widths: {
+        size: 92px,
+        progress: 188px,
+        status: 128px,
+        speed: 96px,
+        eta: 92px,
+        actions: 128px,
+    };
     in property <int> selected_count: 0;
     in property <int> total_task_count: 0;
     in property <string> active_category: "All Tasks";
@@ -345,6 +492,56 @@ export component TaskTable inherits Rectangle {
     callback deselect_all_clicked();
     callback empty_add_clicked();
     callback empty_clear_filters_clicked();
+    callback column_widths_changed(TableColumnWidths);
+    callback column_auto_fit(int, length);
+
+    private property <length> cols_avail_width: max(690px, root.width - 60px);
+    private property <length> fixed_cols_sum: root.column_widths.size
+        + root.column_widths.progress
+        + root.column_widths.status
+        + root.column_widths.speed
+        + root.column_widths.eta
+        + root.column_widths.actions;
+    private property <length> filename_width: max(160px, root.cols_avail_width - root.fixed_cols_sum);
+
+    // Column boundary X positions (relative to TaskTable left edge)
+    private property <length> b0_x: 48px + root.filename_width;
+    private property <length> b1_x: root.b0_x + root.column_widths.size;
+    private property <length> b2_x: root.b1_x + root.column_widths.progress;
+    private property <length> b3_x: root.b2_x + root.column_widths.status;
+    private property <length> b4_x: root.b3_x + root.column_widths.speed;
+    private property <length> b5_x: root.b4_x + root.column_widths.eta;
+
+    private property <int> active_drag_col: -1;
+    private property <TableColumnWidths> snap_widths;
+    private property <length> snap_filename_width: 280px;
+
+    function apply_column_drag(col_idx: int, raw_dx: length) {
+        if col_idx == 0 {
+            let clamped = max(-(root.snap_filename_width - 160px), min(root.snap_widths.size - 68px, raw_dx));
+            root.column_widths.size = root.snap_widths.size - clamped;
+        } else if col_idx == 1 {
+            let clamped = max(-(root.snap_widths.size - 68px), min(root.snap_widths.progress - 136px, raw_dx));
+            root.column_widths.size = root.snap_widths.size + clamped;
+            root.column_widths.progress = root.snap_widths.progress - clamped;
+        } else if col_idx == 2 {
+            let clamped = max(-(root.snap_widths.progress - 136px), min(root.snap_widths.status - 126px, raw_dx));
+            root.column_widths.progress = root.snap_widths.progress + clamped;
+            root.column_widths.status = root.snap_widths.status - clamped;
+        } else if col_idx == 3 {
+            let clamped = max(-(root.snap_widths.status - 126px), min(root.snap_widths.speed - 72px, raw_dx));
+            root.column_widths.status = root.snap_widths.status + clamped;
+            root.column_widths.speed = root.snap_widths.speed - clamped;
+        } else if col_idx == 4 {
+            let clamped = max(-(root.snap_widths.speed - 72px), min(root.snap_widths.eta - 72px, raw_dx));
+            root.column_widths.speed = root.snap_widths.speed + clamped;
+            root.column_widths.eta = root.snap_widths.eta - clamped;
+        } else if col_idx == 5 {
+            let clamped = max(-(root.snap_widths.eta - 72px), min(root.snap_widths.actions - 114px, raw_dx));
+            root.column_widths.eta = root.snap_widths.eta + clamped;
+            root.column_widths.actions = root.snap_widths.actions - clamped;
+        }
+    }
 
     background: DesignTokens.surface-void;
 
@@ -529,7 +726,7 @@ export component TaskTable inherits Rectangle {
             }
         }
 
-        // Fixed Column Header Strip (36px)
+        // Fixed Column Header Strip (36px) with Explorer-style resizable '|' dividers
         Rectangle {
             height: 36px;
             background: DesignTokens.surface-table-header;
@@ -541,98 +738,150 @@ export component TaskTable inherits Rectangle {
             }
 
             HorizontalLayout {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
                 padding-left: 12px;
-                padding-right: 12px;
-                spacing: 8px;
-
-                Text {
-                    width: 38px;
-                    text: "";
-                }
-
-                Text {
-                    horizontal-stretch: 1.0;
-                    min-width: 210px;
-                    text: "FILENAME";
-                    font-size: 11px;
-                    font-weight: 700;
-                    letter-spacing: 0.5px;
-                    color: DesignTokens.text-muted;
-                    vertical-alignment: center;
-                }
-
-                Text {
-                    width: 92px;
-                    text: "SIZE";
-                    font-size: 11px;
-                    font-weight: 700;
-                    letter-spacing: 0.5px;
-                    color: DesignTokens.text-muted;
-                    horizontal-alignment: end;
-                    vertical-alignment: center;
-                }
+                padding-right: 0px;
+                spacing: 0px;
 
                 Rectangle {
-                    width: 204px;
+                    width: 36px;
                     height: parent.height;
-
-                    Text {
-                        x: 12px;
-                        width: parent.width - 12px;
-                        height: parent.height;
-                        text: "PROGRESS";
-                        font-size: 11px;
-                        font-weight: 700;
-                        letter-spacing: 0.5px;
-                        color: DesignTokens.text-muted;
-                        horizontal-alignment: left;
-                        vertical-alignment: center;
-                    }
                 }
 
-                Text {
-                    width: 132px;
-                    text: "STATUS";
-                    font-size: 11px;
-                    font-weight: 700;
-                    letter-spacing: 0.5px;
-                    color: DesignTokens.text-muted;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                HeaderCell {
+                    width: root.filename_width;
+                    label: "FILENAME";
                 }
 
-                Text {
-                    width: 96px;
-                    text: "SPEED";
-                    font-size: 11px;
-                    font-weight: 700;
-                    letter-spacing: 0.5px;
-                    color: DesignTokens.text-muted;
-                    horizontal-alignment: end;
-                    vertical-alignment: center;
+                HeaderCell {
+                    width: root.column_widths.size;
+                    label: "SIZE";
                 }
 
-                Text {
-                    width: 84px;
-                    text: "ETA";
-                    font-size: 11px;
-                    font-weight: 700;
-                    letter-spacing: 0.5px;
-                    color: DesignTokens.text-muted;
-                    horizontal-alignment: end;
-                    vertical-alignment: center;
+                HeaderCell {
+                    width: root.column_widths.progress;
+                    label: "PROGRESS";
                 }
 
-                Text {
-                    width: 104px;
-                    text: "ACTIONS";
-                    font-size: 11px;
-                    font-weight: 700;
-                    letter-spacing: 0.5px;
-                    color: DesignTokens.text-muted;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                HeaderCell {
+                    width: root.column_widths.status;
+                    label: "STATUS";
                 }
+
+                HeaderCell {
+                    width: root.column_widths.speed;
+                    label: "SPEED";
+                }
+
+                HeaderCell {
+                    width: root.column_widths.eta;
+                    label: "ETA";
+                }
+
+                HeaderCell {
+                    width: root.column_widths.actions;
+                    label: "ACTIONS";
+                }
+            }
+
+            // Resizable divider handles overlaid at exact column seams
+            ColumnDivider {
+                boundary_x: root.b0_x;
+                is_dragging: root.active_drag_col == 0;
+                drag_started => {
+                    root.snap_widths = root.column_widths;
+                    root.snap_filename_width = root.filename_width;
+                    root.active_drag_col = 0;
+                }
+                drag_moved(dx) => { root.apply_column_drag(0, dx); }
+                drag_ended => {
+                    root.active_drag_col = -1;
+                    root.column_widths_changed(root.column_widths);
+                }
+                double_clicked => { root.column_auto_fit(0, root.cols_avail_width); }
+            }
+
+            ColumnDivider {
+                boundary_x: root.b1_x;
+                is_dragging: root.active_drag_col == 1;
+                drag_started => {
+                    root.snap_widths = root.column_widths;
+                    root.snap_filename_width = root.filename_width;
+                    root.active_drag_col = 1;
+                }
+                drag_moved(dx) => { root.apply_column_drag(1, dx); }
+                drag_ended => {
+                    root.active_drag_col = -1;
+                    root.column_widths_changed(root.column_widths);
+                }
+                double_clicked => { root.column_auto_fit(1, root.cols_avail_width); }
+            }
+
+            ColumnDivider {
+                boundary_x: root.b2_x;
+                is_dragging: root.active_drag_col == 2;
+                drag_started => {
+                    root.snap_widths = root.column_widths;
+                    root.snap_filename_width = root.filename_width;
+                    root.active_drag_col = 2;
+                }
+                drag_moved(dx) => { root.apply_column_drag(2, dx); }
+                drag_ended => {
+                    root.active_drag_col = -1;
+                    root.column_widths_changed(root.column_widths);
+                }
+                double_clicked => { root.column_auto_fit(2, root.cols_avail_width); }
+            }
+
+            ColumnDivider {
+                boundary_x: root.b3_x;
+                is_dragging: root.active_drag_col == 3;
+                drag_started => {
+                    root.snap_widths = root.column_widths;
+                    root.snap_filename_width = root.filename_width;
+                    root.active_drag_col = 3;
+                }
+                drag_moved(dx) => { root.apply_column_drag(3, dx); }
+                drag_ended => {
+                    root.active_drag_col = -1;
+                    root.column_widths_changed(root.column_widths);
+                }
+                double_clicked => { root.column_auto_fit(3, root.cols_avail_width); }
+            }
+
+            ColumnDivider {
+                boundary_x: root.b4_x;
+                is_dragging: root.active_drag_col == 4;
+                drag_started => {
+                    root.snap_widths = root.column_widths;
+                    root.snap_filename_width = root.filename_width;
+                    root.active_drag_col = 4;
+                }
+                drag_moved(dx) => { root.apply_column_drag(4, dx); }
+                drag_ended => {
+                    root.active_drag_col = -1;
+                    root.column_widths_changed(root.column_widths);
+                }
+                double_clicked => { root.column_auto_fit(4, root.cols_avail_width); }
+            }
+
+            ColumnDivider {
+                boundary_x: root.b5_x;
+                is_dragging: root.active_drag_col == 5;
+                drag_started => {
+                    root.snap_widths = root.column_widths;
+                    root.snap_filename_width = root.filename_width;
+                    root.active_drag_col = 5;
+                }
+                drag_moved(dx) => { root.apply_column_drag(5, dx); }
+                drag_ended => {
+                    root.active_drag_col = -1;
+                    root.column_widths_changed(root.column_widths);
+                }
+                double_clicked => { root.column_auto_fit(5, root.cols_avail_width); }
             }
         }
 
@@ -643,6 +892,8 @@ export component TaskTable inherits Rectangle {
             for item in root.tasks : TaskTableRow {
                 data: item;
                 is_focused_row: item.id == root.focused_task_id;
+                filename_width: root.filename_width;
+                col_widths: root.column_widths;
                 row_focused => { root.row_focused(item.id); }
                 checkbox_toggled => { root.row_selected(item.id); }
                 toggle_pause_resume => { root.row_toggle_pause_resume(item.id); }
@@ -772,5 +1023,17 @@ export component TaskTable inherits Rectangle {
                 }
             }
         }
+    }
+
+    if root.active_drag_col >= 0 : Rectangle {
+        x: root.active_drag_col == 0 ? root.b0_x :
+           root.active_drag_col == 1 ? root.b1_x :
+           root.active_drag_col == 2 ? root.b2_x :
+           root.active_drag_col == 3 ? root.b3_x :
+           root.active_drag_col == 4 ? root.b4_x : root.b5_x;
+        y: root.selected_count > 0 ? 44px : 0px;
+        width: 1px;
+        height: parent.height - self.y;
+        background: DesignTokens.primary-blue.with-alpha(0.55);
     }
 }

@@ -2,6 +2,30 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColumnWidthsData {
+    pub size: f32,
+    pub progress: f32,
+    pub status: f32,
+    pub speed: f32,
+    pub eta: f32,
+    pub actions: f32,
+}
+
+impl Default for ColumnWidthsData {
+    fn default() -> Self {
+        Self {
+            size: 92.0,
+            progress: 188.0,
+            status: 128.0,
+            speed: 96.0,
+            eta: 92.0,
+            actions: 128.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSettingsData {
     pub theme_mode: i32, // 0: Auto, 1: Dark, 2: Light, 3: AMOLED Black
@@ -16,6 +40,8 @@ pub struct UserSettingsData {
     pub global_speed_limit_mb: i32,
     pub max_active_tasks: i32,
     pub default_connections: i32,
+    #[serde(default)]
+    pub column_widths: ColumnWidthsData,
 }
 
 impl Default for UserSettingsData {
@@ -33,6 +59,7 @@ impl Default for UserSettingsData {
             global_speed_limit_mb: 0,
             max_active_tasks: 5,
             default_connections: 4,
+            column_widths: ColumnWidthsData::default(),
         }
     }
 }

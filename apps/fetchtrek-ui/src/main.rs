@@ -98,6 +98,38 @@ fn to_slint_settings(s: &config::UserSettingsData) -> UserSettingsData {
     }
 }
 
+fn to_slint_column_widths(cw: &config::ColumnWidthsData) -> TableColumnWidths {
+    TableColumnWidths {
+        size: cw.size,
+        progress: cw.progress,
+        status: cw.status,
+        speed: cw.speed,
+        eta: cw.eta,
+        actions: cw.actions,
+    }
+}
+
+fn from_slint_column_widths(cw: &TableColumnWidths) -> config::ColumnWidthsData {
+    config::ColumnWidthsData {
+        size: cw.size,
+        progress: cw.progress,
+        status: cw.status,
+        speed: cw.speed,
+        eta: cw.eta,
+        actions: cw.actions,
+    }
+}
+
+fn persist_column_widths(
+    settings_ref: &Arc<RwLock<config::UserSettingsData>>,
+    cw: config::ColumnWidthsData,
+) {
+    if let Ok(mut lock) = settings_ref.write() {
+        lock.column_widths = cw;
+        let _ = config::save_settings(&lock);
+    }
+}
+
 fn apply_ui_settings(win: &MainWindow, settings: &config::UserSettingsData) {
     win.global::<DesignTokens>()
         .set_theme_mode(settings.theme_mode);
@@ -106,6 +138,7 @@ fn apply_ui_settings(win: &MainWindow, settings: &config::UserSettingsData) {
     let limit_mb = settings.global_speed_limit_mb.max(0);
     win.set_active_speed_limit_mb(limit_mb);
     win.set_is_throttled(limit_mb > 0);
+    win.set_table_column_widths(to_slint_column_widths(&settings.column_widths));
 }
 
 fn non_empty_opt(s: &str) -> Option<String> {
@@ -730,6 +763,10 @@ fn main() -> Result<(), slint::PlatformError> {
         main_window.on_settings_modal_save(move |data| {
             if let Some(win) = weak_win.upgrade() {
                 win.set_show_settings_modal(false);
+                let existing_column_widths = settings_ref
+                    .read()
+                    .map(|s| s.column_widths)
+                    .unwrap_or_default();
                 let updated = config::UserSettingsData {
                     theme_mode: data.theme_mode,
                     reduce_motion: data.reduce_motion,
@@ -742,6 +779,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     global_speed_limit_mb: data.global_speed_limit_mb.max(0),
                     max_active_tasks: data.max_active_tasks.clamp(1, 16),
                     default_connections: data.default_connections.clamp(1, 32),
+                    column_widths: existing_column_widths,
                 };
                 apply_ui_settings(&win, &updated);
                 let bytes_per_sec = (updated.global_speed_limit_mb as u64) * 1024 * 1024;
@@ -796,6 +834,29 @@ fn main() -> Result<(), slint::PlatformError> {
                 with_store_mut(|st| {
                     st.clear_filters(&win);
                 });
+            }
+        });
+    }
+
+    // Explorer/Excel-style column width persistence and double-click auto-fit
+    {
+        let settings_ref = current_settings.clone();
+        main_window.on_table_column_widths_changed(move |cw| {
+            persist_column_widths(&settings_ref, from_slint_column_widths(&cw));
+        });
+    }
+    {
+        let weak_win = main_window.as_weak();
+        let settings_ref = current_settings.clone();
+        main_window.on_table_column_auto_fit(move |col_idx, avail_width| {
+            if let Some(win) = weak_win.upgrade() {
+                let current = from_slint_column_widths(&win.get_table_column_widths());
+                if let Some(fitted) =
+                    with_store(|st| st.auto_fit_column(col_idx, current, avail_width))
+                {
+                    win.set_table_column_widths(to_slint_column_widths(&fitted));
+                    persist_column_widths(&settings_ref, fitted);
+                }
             }
         });
     }

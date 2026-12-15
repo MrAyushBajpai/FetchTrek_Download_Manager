@@ -738,4 +738,209 @@ impl TaskStore {
             .map(|t| t.id)
             .collect()
     }
+
+    /// Computes Excel-style auto-fit width for column `col_index` (`0..=5`) and trades
+    /// space cleanly with its right neighbor (and extra slack columns when needed).
+    pub fn auto_fit_column(
+        &self,
+        col_index: i32,
+        current: crate::config::ColumnWidthsData,
+        avail_width: f32,
+    ) -> crate::config::ColumnWidthsData {
+        if !(0..=5).contains(&col_index) {
+            return clamp_column_widths(current, avail_width);
+        }
+
+        let mins = [
+            MIN_FILENAME_WIDTH,
+            MIN_SIZE_WIDTH,
+            MIN_PROGRESS_WIDTH,
+            MIN_STATUS_WIDTH,
+            MIN_SPEED_WIDTH,
+            MIN_ETA_WIDTH,
+            MIN_ACTIONS_WIDTH,
+        ];
+        let total = avail_width.max(mins.iter().sum::<f32>());
+        let clamped = clamp_column_widths(current, total);
+        let fixed_sum = clamped.size
+            + clamped.progress
+            + clamped.status
+            + clamped.speed
+            + clamped.eta
+            + clamped.actions;
+        let mut w = [
+            (total - fixed_sum).max(MIN_FILENAME_WIDTH),
+            clamped.size,
+            clamped.progress,
+            clamped.status,
+            clamped.speed,
+            clamped.eta,
+            clamped.actions,
+        ];
+
+        let target = self
+            .measure_ideal_column_width(col_index)
+            .max(mins[col_index as usize]);
+        let idx = col_index as usize;
+        let next = idx + 1;
+        let delta = target - w[idx];
+
+        if delta > 0.0 {
+            let mut need = delta;
+            let give_next = need.min((w[next] - mins[next]).max(0.0));
+            w[idx] += give_next;
+            w[next] -= give_next;
+            need -= give_next;
+
+            // If a double-clicked FILENAME or cell still overflows after exhausting immediate
+            // neighbor slack, borrow remaining slack across downstream columns cleanly.
+            if need > 0.5 && idx == 0 {
+                for other in [2usize, 4, 5, 3, 6] {
+                    if need <= 0.5 {
+                        break;
+                    }
+                    let slack = (w[other] - mins[other]).max(0.0);
+                    let take = need.min(slack);
+                    w[idx] += take;
+                    w[other] -= take;
+                    need -= take;
+                }
+            }
+        } else if delta < 0.0 {
+            let give_back = (-delta).min((w[idx] - mins[idx]).max(0.0));
+            w[idx] -= give_back;
+            w[next] += give_back;
+        }
+
+        clamp_column_widths(
+            crate::config::ColumnWidthsData {
+                size: w[1],
+                progress: w[2],
+                status: w[3],
+                speed: w[4],
+                eta: w[5],
+                actions: w[6],
+            },
+            total,
+        )
+    }
+
+    fn measure_ideal_column_width(&self, col_index: i32) -> f32 {
+        let visible: Vec<&TaskModelRecord> = self
+            .id_order
+            .iter()
+            .filter_map(|id| self.tasks.get(id))
+            .filter(|r| self.matches_filter(r))
+            .collect();
+        let rows: Vec<&TaskModelRecord> = if visible.is_empty() {
+            self.tasks.values().collect()
+        } else {
+            visible
+        };
+
+        // 24px accounts for 10px left + 10px right inner padding plus 4px safety clearance.
+        match col_index {
+            0 => {
+                let header_w = estimate_sans_width("FILENAME", 11.0) + 24.0;
+                let max_row_w = rows
+                    .iter()
+                    .map(|r| 52.0 + 10.0 + estimate_sans_width(&r.filename, 13.0) + 28.0)
+                    .fold(0.0_f32, f32::max);
+                header_w.max(max_row_w)
+            }
+            1 => {
+                let header_w = estimate_sans_width("SIZE", 11.0) + 24.0;
+                let max_row_w = rows
+                    .iter()
+                    .map(|r| estimate_mono_width(&format_bytes(r.total_bytes)) + 24.0)
+                    .fold(0.0_f32, f32::max);
+                header_w.max(max_row_w)
+            }
+            2 => 204.0,
+            3 => 132.0,
+            4 => {
+                let header_w = estimate_sans_width("SPEED", 11.0) + 24.0;
+                let max_row_w = rows
+                    .iter()
+                    .map(|r| estimate_mono_width(&format_speed(r.speed_bps)) + 24.0)
+                    .fold(0.0_f32, f32::max);
+                header_w.max(max_row_w)
+            }
+            5 => {
+                let header_w = estimate_sans_width("ETA", 11.0) + 24.0;
+                let max_row_w = rows
+                    .iter()
+                    .map(|r| {
+                        let eta = format_eta(r.total_bytes, r.downloaded_bytes, r.speed_bps);
+                        estimate_mono_width(&eta) + 24.0
+                    })
+                    .fold(0.0_f32, f32::max);
+                header_w.max(max_row_w)
+            }
+            _ => MIN_ACTIONS_WIDTH,
+        }
+    }
+}
+
+pub const MIN_FILENAME_WIDTH: f32 = 160.0;
+pub const MIN_SIZE_WIDTH: f32 = 68.0;
+pub const MIN_PROGRESS_WIDTH: f32 = 136.0;
+pub const MIN_STATUS_WIDTH: f32 = 126.0;
+pub const MIN_SPEED_WIDTH: f32 = 72.0;
+pub const MIN_ETA_WIDTH: f32 = 72.0;
+pub const MIN_ACTIONS_WIDTH: f32 = 114.0;
+
+pub fn clamp_column_widths(
+    mut cw: crate::config::ColumnWidthsData,
+    avail_width: f32,
+) -> crate::config::ColumnWidthsData {
+    cw.size = cw.size.max(MIN_SIZE_WIDTH);
+    cw.progress = cw.progress.max(MIN_PROGRESS_WIDTH);
+    cw.status = cw.status.max(MIN_STATUS_WIDTH);
+    cw.speed = cw.speed.max(MIN_SPEED_WIDTH);
+    cw.eta = cw.eta.max(MIN_ETA_WIDTH);
+    cw.actions = cw.actions.max(MIN_ACTIONS_WIDTH);
+
+    let max_fixed = (avail_width - MIN_FILENAME_WIDTH).max(0.0);
+    let sum_fixed = cw.size + cw.progress + cw.status + cw.speed + cw.eta + cw.actions;
+    if avail_width > 0.0 && sum_fixed > max_fixed {
+        // Trim excess linearly above minimum widths so FILENAME never gets squeezed below min.
+        let mut excess = sum_fixed - max_fixed;
+        let fields = [
+            (&mut cw.progress, MIN_PROGRESS_WIDTH),
+            (&mut cw.actions, MIN_ACTIONS_WIDTH),
+            (&mut cw.speed, MIN_SPEED_WIDTH),
+            (&mut cw.eta, MIN_ETA_WIDTH),
+            (&mut cw.status, MIN_STATUS_WIDTH),
+            (&mut cw.size, MIN_SIZE_WIDTH),
+        ];
+        for (val, min_v) in fields {
+            if excess <= 0.0 {
+                break;
+            }
+            let slack = (*val - min_v).max(0.0);
+            let cut = excess.min(slack);
+            *val -= cut;
+            excess -= cut;
+        }
+    }
+    cw
+}
+
+fn estimate_sans_width(text: &str, font_px: f32) -> f32 {
+    let scale = font_px / 13.0;
+    text.chars()
+        .map(|ch| match ch {
+            'M' | 'W' | 'm' | 'w' => 10.2 * scale,
+            'i' | 'l' | 't' | 'f' | 'r' | 'j' | 'I' | '.' | ',' | '-' | '_' | ':' | ' ' => {
+                4.8 * scale
+            }
+            'A'..='Z' => 8.4 * scale,
+            _ => 7.4 * scale,
+        })
+        .sum()
+}
+
+fn estimate_mono_width(text: &str) -> f32 {
+    text.chars().count() as f32 * 7.6
 }

@@ -1,14 +1,14 @@
 import { DesignTokens } from "tokens.slint";
 import { HeaderBar } from "header.slint";
 import { Sidebar } from "sidebar.slint";
-import { TaskTable, TaskRowData } from "task_table.slint";
+import { TaskTable, TaskRowData, TableColumnWidths } from "task_table.slint";
 import { TaskDisplayStatus } from "status_pill.slint";
 import { Inspector, InspectorDetails, ChunkSlice, WorkerCursor } from "inspector.slint";
 import { AddDownloadModal, AddTaskFormData } from "add_dialog.slint";
 import { PreferencesModal, UserSettingsData } from "settings_modal.slint";
 
 export { DesignTokens }
-export { TaskRowData }
+export { TaskRowData, TableColumnWidths }
 export { TaskDisplayStatus }
 export { InspectorDetails, ChunkSlice, WorkerCursor }
 export { AddTaskFormData }
@@ -48,6 +48,14 @@ export component MainWindow inherits Window {
     in-out property <int> import_preview_count: 0;
     in-out property <AddTaskFormData> add_form_data;
     in-out property <UserSettingsData> settings_data;
+    in-out property <TableColumnWidths> table_column_widths: {
+        size: 92px,
+        progress: 188px,
+        status: 128px,
+        speed: 96px,
+        eta: 92px,
+        actions: 128px,
+    };
 
     callback add_download_clicked();
     callback resume_all_clicked();
@@ -82,6 +90,8 @@ export component MainWindow inherits Window {
     callback settings_modal_browse_path();
     callback settings_live_theme_changed(int);
     callback settings_live_reduce_motion_changed(bool);
+    callback table_column_widths_changed(TableColumnWidths);
+    callback table_column_auto_fit(int, length);
 
     forward-focus: key_handler;
     key_handler := FocusScope {
@@ -167,6 +177,7 @@ export component MainWindow inherits Window {
                 TaskTable {
                     vertical-stretch: 1.0;
                     tasks <=> root.tasks;
+                    column_widths <=> root.table_column_widths;
                     selected_count: root.selected_count;
                     total_task_count: root.count_all;
                     active_category: root.active_category;
@@ -183,6 +194,8 @@ export component MainWindow inherits Window {
                     deselect_all_clicked => { root.deselect_all_clicked(); }
                     empty_add_clicked => { root.add_download_clicked(); }
                     empty_clear_filters_clicked => { root.empty_clear_filters_clicked(); }
+                    column_widths_changed(cw) => { root.table_column_widths_changed(cw); }
+                    column_auto_fit(col, avail) => { root.table_column_auto_fit(col, avail); }
                 }
 
                 Inspector {

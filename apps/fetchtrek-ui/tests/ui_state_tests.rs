@@ -6,10 +6,13 @@ use fetchtrek_types::TaskState;
 use fetchtrek_ui::clipboard::{
     inspect_clipboard_for_url, read_clipboard_text, write_clipboard_text,
 };
-use fetchtrek_ui::config::{parse_urls_from_text, resolve_destination_file_path, UserSettingsData};
+use fetchtrek_ui::config::{
+    parse_urls_from_text, resolve_destination_file_path, ColumnWidthsData, UserSettingsData,
+};
 use fetchtrek_ui::ipc_bridge::{detect_missing_active_tasks, should_refresh_on_response};
 use fetchtrek_ui::store::{
-    extract_file_type, format_eta, infer_protocol, TaskModelRecord, TaskStore,
+    clamp_column_widths, extract_file_type, format_eta, infer_protocol, TaskModelRecord, TaskStore,
+    MIN_PROGRESS_WIDTH, MIN_SIZE_WIDTH,
 };
 use fetchtrek_ui::{DesignTokens, MainWindow, TaskDisplayStatus, TaskRowData};
 use slint::{ComponentHandle, Model, VecModel};
@@ -576,6 +579,7 @@ fn test_user_settings_deserializes_legacy_without_reduce_motion() {
         serde_json::from_str(legacy_json).expect("legacy settings json must parse cleanly");
     assert_eq!(parsed.theme_mode, 1);
     assert!(!parsed.reduce_motion);
+    assert_eq!(parsed.column_widths, ColumnWidthsData::default());
     assert!(!should_refresh_on_response(
         &IpcResponse::SpeedLimitUpdated {
             bytes_per_sec: 1_048_576
@@ -604,4 +608,71 @@ fn test_extract_file_type_whitelist_and_misc_fallback() {
         assert_eq!(tag, expected, "unexpected tag for {name}");
         assert!(tag.len() <= 5, "badge exceeds 5 chars for {name}: {tag}");
     }
+}
+
+#[test]
+fn test_column_widths_persistence_and_auto_fit() {
+    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
+        Ok(Ok(w)) => w,
+        Ok(Err(_)) | Err(_) => return,
+    };
+    let model = Rc::new(VecModel::<TaskRowData>::default());
+    let mut store = TaskStore::new(model);
+
+    let mut summaries = make_test_summaries();
+    summaries[0].filename =
+        "very-long-ubuntu-24.04.2-live-server-amd64-custom-build.iso".to_string();
+    store.set_initial_tasks(summaries, &window);
+
+    let avail_w = 996.0;
+    let defaults = ColumnWidthsData::default();
+    let initial_fn_w = avail_w
+        - (defaults.size
+            + defaults.progress
+            + defaults.status
+            + defaults.speed
+            + defaults.eta
+            + defaults.actions);
+
+    // Double-clicking FILENAME divider expands FILENAME by trading with adjacent & slack cols
+    let fitted = store.auto_fit_column(0, defaults, avail_w);
+    let fitted_fn_w = avail_w
+        - (fitted.size
+            + fitted.progress
+            + fitted.status
+            + fitted.speed
+            + fitted.eta
+            + fitted.actions);
+    assert!(
+        fitted_fn_w > initial_fn_w + 40.0,
+        "FILENAME must expand to reveal long name (before={initial_fn_w}, after={fitted_fn_w})"
+    );
+    assert!(fitted.size >= MIN_SIZE_WIDTH);
+    assert!(fitted.progress >= MIN_PROGRESS_WIDTH);
+
+    // Double-clicking an oversized SIZE column tightens SIZE back down cleanly into PROGRESS
+    let bloated_size = ColumnWidthsData {
+        size: 190.0,
+        ..defaults
+    };
+    let tightened = store.auto_fit_column(1, bloated_size, avail_w);
+    assert!(tightened.size < bloated_size.size);
+    assert!(tightened.progress > bloated_size.progress);
+
+    // Clamping prevents fixed columns from exceeding avail_w - MIN_FILENAME_WIDTH
+    let clamped = clamp_column_widths(
+        ColumnWidthsData {
+            size: 500.0,
+            progress: 500.0,
+            ..defaults
+        },
+        avail_w,
+    );
+    let sum = clamped.size
+        + clamped.progress
+        + clamped.status
+        + clamped.speed
+        + clamped.eta
+        + clamped.actions;
+    assert!(sum <= avail_w - 160.0 + 0.01);
 }
