@@ -229,3 +229,23 @@ async fn test_async_slab_acquisition_and_backpressure_relief() {
 
     assert_eq!(acquired_index.load(Ordering::SeqCst), freed_index);
 }
+
+#[test]
+fn test_slab_pool_defers_arena_allocation_until_first_acquire() {
+    let pool = SlabPool::new();
+    assert!(
+        !pool.is_allocated(),
+        "SlabPool::new must defer 16 MiB arena allocation until first lease"
+    );
+    assert_eq!(pool.available_slabs(), TOTAL_SLABS);
+    assert!(!pool.is_under_backpressure());
+
+    let mut lease = pool.acquire().expect("first acquire must succeed");
+    assert!(pool.is_allocated());
+    assert_eq!(pool.available_slabs(), TOTAL_SLABS - 1);
+    lease.as_mut_slice()[..4].copy_from_slice(b"FTBK");
+    lease.valid_bytes = 4;
+    assert_eq!(lease.valid_slice(), b"FTBK");
+    drop(lease);
+    assert_eq!(pool.available_slabs(), TOTAL_SLABS);
+}

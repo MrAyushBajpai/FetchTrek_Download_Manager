@@ -300,22 +300,32 @@ impl DaemonEngine {
             let _ = self.controller.pause_task(id).await;
         }
 
-        // 3. Await background tasks termination
-        if let Some(handle) = self.accept_handle.lock().await.take() {
-            let _ = handle.await;
-        }
-        if let Some(handle) = self.telemetry_handle.lock().await.take() {
-            let _ = handle.await;
-        }
+        // 3. Await background tasks termination concurrently
+        let accept_fut = async {
+            if let Some(handle) = self.accept_handle.lock().await.take() {
+                let _ = handle.await;
+            }
+        };
+        let telemetry_fut = async {
+            if let Some(handle) = self.telemetry_handle.lock().await.take() {
+                let _ = handle.await;
+            }
+        };
+        tokio::join!(accept_fut, telemetry_fut);
 
-        // 4. Flush pending database micro-transactions and truncate WAL
-        let db = self
-            .database
-            .lock()
-            .map_err(|e| DaemonError::Internal(e.to_string()))?;
-        db.connection()
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            .map_err(|e| DaemonError::Internal(e.to_string()))?;
+        // 4. Flush pending database micro-transactions and truncate WAL off the async reactor
+        let db = Arc::clone(&self.database);
+        tokio::task::spawn_blocking(move || {
+            let guard = db
+                .lock()
+                .map_err(|e| DaemonError::Internal(e.to_string()))?;
+            guard
+                .connection()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .map_err(|e| DaemonError::Internal(e.to_string()))
+        })
+        .await
+        .map_err(|e| DaemonError::Internal(e.to_string()))??;
 
         Ok(())
     }

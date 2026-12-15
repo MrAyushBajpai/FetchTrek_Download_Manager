@@ -158,32 +158,46 @@ impl Database {
 
         let user_version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
         if user_version < CURRENT_SCHEMA_VERSION {
-            // Apply embedded DDL schema migrations idempotently
-            conn.execute_batch(SCHEMA_DDL)
+            // Batch DDL, column migrations, and user_version bump into one transaction so fresh opens commit once.
+            conn.execute_batch("BEGIN IMMEDIATE;")
                 .map_err(|e| PersistenceError::Migration(e.to_string()))?;
-
-            // Migrate pre-existing tasks tables missing newly added metadata columns
-            if !is_new {
-                let existing_cols: Vec<String> = {
-                    let mut stmt = conn.prepare("PRAGMA table_info(tasks);")?;
-                    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
-                    rows.collect::<Result<Vec<_>, _>>()?
-                };
-                if !existing_cols.iter().any(|c| c == "supports_ranges") {
-                    conn.execute(
-                        "ALTER TABLE tasks ADD COLUMN supports_ranges INTEGER NOT NULL DEFAULT 1;",
-                        [],
-                    )
+            let migrate_res = (|| -> Result<(), PersistenceError> {
+                conn.execute_batch(SCHEMA_DDL)
                     .map_err(|e| PersistenceError::Migration(e.to_string()))?;
-                }
-                if !existing_cols.iter().any(|c| c == "last_error") {
-                    conn.execute("ALTER TABLE tasks ADD COLUMN last_error TEXT;", [])
+
+                if !is_new {
+                    let existing_cols: Vec<String> = {
+                        let mut stmt = conn.prepare("PRAGMA table_info(tasks);")?;
+                        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                        rows.collect::<Result<Vec<_>, _>>()?
+                    };
+                    if !existing_cols.iter().any(|c| c == "supports_ranges") {
+                        conn.execute(
+                            "ALTER TABLE tasks ADD COLUMN supports_ranges INTEGER NOT NULL DEFAULT 1;",
+                            [],
+                        )
                         .map_err(|e| PersistenceError::Migration(e.to_string()))?;
+                    }
+                    if !existing_cols.iter().any(|c| c == "last_error") {
+                        conn.execute("ALTER TABLE tasks ADD COLUMN last_error TEXT;", [])
+                            .map_err(|e| PersistenceError::Migration(e.to_string()))?;
+                    }
+                }
+
+                conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))
+                    .map_err(|e| PersistenceError::Migration(e.to_string()))?;
+                Ok(())
+            })();
+
+            match migrate_res {
+                Ok(()) => conn
+                    .execute_batch("COMMIT;")
+                    .map_err(|e| PersistenceError::Migration(e.to_string()))?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(e);
                 }
             }
-
-            conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))
-                .map_err(|e| PersistenceError::Migration(e.to_string()))?;
         }
 
         Ok(())

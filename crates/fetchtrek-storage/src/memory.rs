@@ -1,7 +1,7 @@
 use core::cell::UnsafeCell;
 use core::fmt;
 use std::alloc::{alloc_zeroed, handle_alloc_error, Layout};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crossbeam_queue::ArrayQueue;
 
@@ -22,8 +22,19 @@ impl fmt::Debug for SlabBuffer {
     }
 }
 
+fn allocate_slab_arena() -> Box<[UnsafeCell<SlabBuffer>; TOTAL_SLABS]> {
+    let layout = Layout::new::<[UnsafeCell<SlabBuffer>; TOTAL_SLABS]>();
+    // SAFETY: Allocates the 16 MiB arena directly on heap memory to avoid stack overflow.
+    // Zeroed memory is a valid representation for [u8; SLAB_SIZE].
+    let ptr = unsafe { alloc_zeroed(layout) as *mut [UnsafeCell<SlabBuffer>; TOTAL_SLABS] };
+    if ptr.is_null() {
+        handle_alloc_error(layout);
+    }
+    unsafe { Box::from_raw(ptr) }
+}
+
 pub struct SlabPool {
-    storage: Box<[UnsafeCell<SlabBuffer>; TOTAL_SLABS]>,
+    storage: OnceLock<Box<[UnsafeCell<SlabBuffer>; TOTAL_SLABS]>>,
     free_indices: ArrayQueue<usize>,
     available_notify: tokio::sync::Notify,
 }
@@ -35,32 +46,30 @@ unsafe impl Sync for SlabPool {}
 
 impl SlabPool {
     pub fn new() -> Arc<Self> {
-        let layout = Layout::new::<[UnsafeCell<SlabBuffer>; TOTAL_SLABS]>();
-        // SAFETY: Allocates the 16 MiB arena directly on heap memory to avoid stack overflow.
-        // Zeroed memory is a valid representation for [u8; SLAB_SIZE].
-        let ptr = unsafe { alloc_zeroed(layout) as *mut [UnsafeCell<SlabBuffer>; TOTAL_SLABS] };
-        if ptr.is_null() {
-            handle_alloc_error(layout);
-        }
-        let storage = unsafe { Box::from_raw(ptr) };
-
         let free_indices = ArrayQueue::new(TOTAL_SLABS);
         for i in 0..TOTAL_SLABS {
             let _ = free_indices.push(i);
         }
 
         Arc::new(Self {
-            storage,
+            storage: OnceLock::new(),
             free_indices,
             available_notify: tokio::sync::Notify::new(),
         })
     }
 
+    pub fn is_allocated(&self) -> bool {
+        self.storage.get().is_some()
+    }
+
     pub fn acquire(self: &Arc<Self>) -> Option<LeasedSlab> {
-        self.free_indices.pop().map(|index| LeasedSlab {
-            pool: Arc::clone(self),
-            index,
-            valid_bytes: 0,
+        self.free_indices.pop().map(|index| {
+            let _ = self.storage.get_or_init(allocate_slab_arena);
+            LeasedSlab {
+                pool: Arc::clone(self),
+                index,
+                valid_bytes: 0,
+            }
         })
     }
 
@@ -118,13 +127,15 @@ unsafe impl Send for LeasedSlab {}
 
 impl LeasedSlab {
     pub fn as_slice(&self) -> &[u8] {
-        let ptr = self.pool.storage[self.index].get();
+        let arena = self.pool.storage.get_or_init(allocate_slab_arena);
+        let ptr = arena[self.index].get();
         // SAFETY: `self.index` is exclusively held by this lease.
         unsafe { &(*ptr).data }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        let ptr = self.pool.storage[self.index].get();
+        let arena = self.pool.storage.get_or_init(allocate_slab_arena);
+        let ptr = arena[self.index].get();
         // SAFETY: `&mut self` and unique index ownership guarantee no aliasing references.
         unsafe { &mut (*ptr).data }
     }
