@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fetchtrek_types::TaskState;
@@ -24,12 +26,33 @@ pub fn rewind_cursor_with_bytes(current_cursor: u64, range_start: u64, rewind_by
     std::cmp::max(range_start, current_cursor.saturating_sub(rewind_bytes))
 }
 
-/// Detects the on-disk file size for a task by inspecting its staging file or final destination.
-pub fn find_task_file_size(task: &TaskRecord) -> Option<u64> {
-    let dest_path = std::path::Path::new(&task.destination_path);
+enum ParentDirState {
+    Missing,
+    Exists,
+    Scanned(Vec<(String, PathBuf)>),
+}
+
+fn find_task_file_size_with_cache(
+    task: &TaskRecord,
+    parent_cache: &mut HashMap<PathBuf, ParentDirState>,
+) -> Option<u64> {
+    let dest_path = Path::new(&task.destination_path);
     let parent = dest_path
         .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    if !parent_cache.contains_key(parent) {
+        let state = match std::fs::metadata(parent) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ParentDirState::Missing,
+            _ => ParentDirState::Exists,
+        };
+        parent_cache.insert(parent.to_path_buf(), state);
+    }
+
+    if matches!(parent_cache.get(parent), Some(ParentDirState::Missing)) {
+        return None;
+    }
 
     // 1. Direct check for default staging file: .fetchtrek_temp_{task_id}.part
     let default_staging = parent.join(format!(".fetchtrek_temp_{}.part", task.id));
@@ -37,13 +60,27 @@ pub fn find_task_file_size(task: &TaskRecord) -> Option<u64> {
         return Some(meta.len());
     }
 
-    // 2. Scan parent directory for matching staging pattern .fetchtrek_temp_{task_id}*
+    // 2. Scan parent directory once per recovery pass for custom staging pattern .fetchtrek_temp_{task_id}*
     let prefix = format!(".fetchtrek_temp_{}", task.id);
-    if let Ok(entries) = std::fs::read_dir(parent) {
-        for entry in entries.flatten() {
-            if let Ok(name) = entry.file_name().into_string() {
+    if let Some(state) = parent_cache.get_mut(parent) {
+        if matches!(state, ParentDirState::Exists) {
+            let mut staging_entries = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    if let Ok(name) = entry.file_name().into_string() {
+                        if name.starts_with(".fetchtrek_temp_") {
+                            staging_entries.push((name, entry.path()));
+                        }
+                    }
+                }
+            }
+            *state = ParentDirState::Scanned(staging_entries);
+        }
+
+        if let ParentDirState::Scanned(staging_entries) = state {
+            for (name, path) in staging_entries {
                 if name.starts_with(&prefix) {
-                    if let Ok(meta) = entry.metadata() {
+                    if let Ok(meta) = std::fs::metadata(path) {
                         return Some(meta.len());
                     }
                 }
@@ -59,6 +96,11 @@ pub fn find_task_file_size(task: &TaskRecord) -> Option<u64> {
     None
 }
 
+/// Detects the on-disk file size for a task by inspecting its staging file or final destination.
+pub fn find_task_file_size(task: &TaskRecord) -> Option<u64> {
+    find_task_file_size_with_cache(task, &mut HashMap::new())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveredTask {
     pub task: TaskRecord,
@@ -71,49 +113,50 @@ impl Database {
         // Step 1: Ensure WAL replay completed without corruption
         self.quick_check()?;
 
-        // Step 2: Query all active / interrupted tasks at process boot
-        let sql = format!(
-            "SELECT {} FROM tasks WHERE status IN (1, 2, 3, 5, 6) ORDER BY priority DESC, created_at ASC",
-            crate::repository::TASK_SELECT_COLS
-        );
-        let mut select_stmt = self.connection().prepare(&sql)?;
+        // Wrap full recovery in one outer savepoint so all updates commit in a single WAL transaction.
+        self.connection()
+            .execute_batch("SAVEPOINT recover_all_sp;")?;
 
-        let tasks: Vec<TaskRecord> = select_stmt
-            .query_map([], crate::repository::map_task_row)?
-            .collect::<Result<Vec<_>, _>>()?;
+        let res = (|| -> Result<Vec<RecoveredTask>, PersistenceError> {
+            // Step 2: Query all active / interrupted tasks at process boot
+            let sql = format!(
+                "SELECT {} FROM tasks WHERE status IN (1, 2, 3, 5, 6) ORDER BY priority DESC, created_at ASC",
+                crate::repository::TASK_SELECT_COLS
+            );
+            let tasks: Vec<TaskRecord> = {
+                let mut select_stmt = self.connection().prepare(&sql)?;
+                let rows = select_stmt
+                    .query_map([], crate::repository::map_task_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
 
-        drop(select_stmt);
+            if tasks.is_empty() {
+                return Ok(Vec::new());
+            }
 
-        if tasks.is_empty() {
-            return Ok(Vec::new());
-        }
+            // Prepare statements outside loop for high-throughput recovery
+            let mut update_seg_stmt = self.connection().prepare(
+                "UPDATE task_segments 
+                 SET current_cursor = ?1, status = 0, worker_id = NULL 
+                 WHERE task_id = ?2 AND segment_index = ?3",
+            )?;
 
-        // Prepare statements outside loop for high-throughput recovery
-        let mut update_seg_stmt = self.connection().prepare(
-            "UPDATE task_segments 
-             SET current_cursor = ?1, status = 0, worker_id = NULL 
-             WHERE task_id = ?2 AND segment_index = ?3",
-        )?;
+            let mut update_task_stmt = self.connection().prepare(
+                "UPDATE tasks 
+                 SET status = ?1, downloaded_bytes = ?2, updated_at = ?3 
+                 WHERE id = ?4",
+            )?;
 
-        let mut update_task_stmt = self.connection().prepare(
-            "UPDATE tasks 
-             SET status = ?1, downloaded_bytes = ?2, updated_at = ?3 
-             WHERE id = ?4",
-        )?;
+            let mut recovered = Vec::with_capacity(tasks.len());
+            let mut parent_cache = HashMap::new();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
 
-        let mut recovered = Vec::with_capacity(tasks.len());
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-
-        for mut task in tasks {
-            self.connection()
-                .execute_batch("SAVEPOINT recover_task_sp;")?;
-
-            let on_disk_len = find_task_file_size(&task);
-
-            let res = (|| -> Result<(Vec<TaskSegmentRecord>, u64), PersistenceError> {
+            for mut task in tasks {
+                let on_disk_len = find_task_file_size_with_cache(&task, &mut parent_cache);
                 let mut segments = self.get_segments(task.id)?;
                 let mut total_discarded = 0u64;
 
@@ -152,28 +195,28 @@ impl Database {
                     task.id,
                 ])?;
 
-                Ok((segments, total_discarded))
-            })();
+                recovered.push(RecoveredTask {
+                    task,
+                    segments,
+                    discarded_tail_bytes: total_discarded,
+                });
+            }
 
-            match res {
-                Ok((segments, discarded_tail_bytes)) => {
-                    self.connection()
-                        .execute_batch("RELEASE SAVEPOINT recover_task_sp;")?;
-                    recovered.push(RecoveredTask {
-                        task,
-                        segments,
-                        discarded_tail_bytes,
-                    });
-                }
-                Err(e) => {
-                    let _ = self.connection().execute_batch(
-                        "ROLLBACK TO SAVEPOINT recover_task_sp; RELEASE SAVEPOINT recover_task_sp;",
-                    );
-                    return Err(e);
-                }
+            Ok(recovered)
+        })();
+
+        match res {
+            Ok(recovered) => {
+                self.connection()
+                    .execute_batch("RELEASE SAVEPOINT recover_all_sp;")?;
+                Ok(recovered)
+            }
+            Err(e) => {
+                let _ = self.connection().execute_batch(
+                    "ROLLBACK TO SAVEPOINT recover_all_sp; RELEASE SAVEPOINT recover_all_sp;",
+                );
+                Err(e)
             }
         }
-
-        Ok(recovered)
     }
 }

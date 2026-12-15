@@ -269,3 +269,159 @@ fn test_recovery_disk_file_clamping() {
     assert_eq!(rec.discarded_tail_bytes, 200_000 - 131_072);
     assert_eq!(rec.task.downloaded_bytes, 131_072);
 }
+
+#[test]
+fn test_recovery_cached_dir_probes_handle_staging_variants_and_missing_parent() {
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let temp = TempDbGuard::new("recovery_cached_dir_probes");
+    let db = Database::open(&temp.path).expect("open db failed");
+
+    let shared_dir = std::env::temp_dir().join(format!(
+        "fetchtrek_recovery_dir_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&shared_dir).expect("create shared temp dir");
+    let _dir_guard = TempDirGuard(shared_dir.clone());
+
+    let cases = [
+        (
+            "default_staging",
+            shared_dir.join("a_default.bin"),
+            140_000usize,
+        ),
+        (
+            "custom_staging",
+            shared_dir.join("b_custom.bin"),
+            150_000usize,
+        ),
+        ("final_dest", shared_dir.join("c_final.bin"), 160_000usize),
+        (
+            "missing_parent",
+            shared_dir.join("nonexistent_subdir").join("d_missing.bin"),
+            0usize,
+        ),
+    ];
+
+    let mut task_ids = Vec::with_capacity(cases.len());
+    for (idx, (label, dest_path, _)) in cases.iter().enumerate() {
+        let mut new_task = NewTask::new(
+            format!("uuid-cache-probe-{idx}-{label}"),
+            format!("https://cdn.example.com/{label}.bin"),
+            dest_path.to_str().unwrap(),
+            format!("{label}.bin"),
+            "https",
+            1_000_000,
+        );
+        new_task.status = TaskState::Active;
+        new_task.downloaded_bytes = 200_000;
+        let id = db.create_task(&new_task).expect("create_task");
+        let seg = TaskSegmentRecord::new(id, 0, 0, 999_999, 200_000, 1);
+        db.save_segments(id, &[seg]).expect("save_segments");
+        task_ids.push(id);
+    }
+
+    std::fs::write(
+        shared_dir.join(format!(".fetchtrek_temp_{}.part", task_ids[0])),
+        vec![0u8; cases[0].2],
+    )
+    .expect("write default staging");
+    std::fs::write(
+        shared_dir.join(format!(".fetchtrek_temp_{}_custom.tmp", task_ids[1])),
+        vec![0u8; cases[1].2],
+    )
+    .expect("write custom staging");
+    std::fs::write(&cases[2].1, vec![0u8; cases[2].2]).expect("write final destination");
+
+    let recovered = db
+        .recover_interrupted_tasks()
+        .expect("recover_interrupted_tasks failed");
+    assert_eq!(recovered.len(), cases.len());
+
+    // First 3 tasks clamp to disk size (< 200_000) and rewind to 131_072; missing parent uses DB cursor 200_000 -> 196_608
+    let expected_cursors = [131_072u64, 131_072u64, 131_072u64, 196_608u64];
+    for (rec, expected) in recovered.iter().zip(expected_cursors) {
+        assert_eq!(rec.task.status, TaskState::Paused);
+        assert_eq!(
+            rec.segments[0].current_cursor, expected,
+            "unexpected rewound cursor for task {}",
+            rec.task.uuid
+        );
+    }
+}
+
+#[test]
+fn test_recovery_atomic_savepoint_and_empty_noop() {
+    let temp = TempDbGuard::new("recovery_atomic_sp");
+    let db = Database::open(&temp.path).expect("open db failed");
+
+    // Empty DB must cleanly release outer savepoint and leave connection in autocommit mode
+    assert!(db.recover_interrupted_tasks().unwrap().is_empty());
+    assert!(db.connection().is_autocommit());
+
+    let mut ids = Vec::new();
+    for i in 0..2 {
+        let mut new_task = NewTask::new(
+            format!("uuid-atomic-{i}"),
+            format!("https://cdn.example.com/atomic_{i}.bin"),
+            format!("/var/tmp/atomic_{i}.bin"),
+            format!("atomic_{i}.bin"),
+            "https",
+            1_000_000,
+        );
+        new_task.status = TaskState::Active;
+        new_task.downloaded_bytes = 100_000;
+        let id = db.create_task(&new_task).unwrap();
+        let seg = TaskSegmentRecord::new(id, 0, 0, 999_999, 100_000, 1);
+        db.save_segments(id, &[seg]).unwrap();
+        ids.push(id);
+    }
+
+    // Abort update on second task to verify first task is rolled back atomically too
+    db.connection()
+        .execute_batch(&format!(
+            "CREATE TRIGGER abort_second_task BEFORE UPDATE ON tasks
+             WHEN NEW.id = {}
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected recovery failure');
+             END;",
+            ids[1]
+        ))
+        .unwrap();
+
+    assert!(db.recover_interrupted_tasks().is_err());
+    assert!(db.connection().is_autocommit());
+
+    for id in &ids {
+        let task = db.get_task_by_id(*id).unwrap().unwrap();
+        assert_eq!(
+            task.status,
+            TaskState::Active,
+            "task {id} must roll back cleanly on mid-recovery error"
+        );
+    }
+
+    // Drop trigger and verify recovery composes inside an outer savepoint
+    db.connection()
+        .execute_batch("DROP TRIGGER abort_second_task; SAVEPOINT caller_tx;")
+        .unwrap();
+    let recovered = db.recover_interrupted_tasks().unwrap();
+    assert_eq!(recovered.len(), 2);
+    db.connection()
+        .execute_batch("ROLLBACK TO SAVEPOINT caller_tx; RELEASE SAVEPOINT caller_tx;")
+        .unwrap();
+    assert!(db.connection().is_autocommit());
+    assert_eq!(
+        db.get_task_by_id(ids[0]).unwrap().unwrap().status,
+        TaskState::Active
+    );
+}

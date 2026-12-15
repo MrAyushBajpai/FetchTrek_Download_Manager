@@ -456,7 +456,7 @@ impl Database {
     }
 
     pub fn get_segments(&self, task_id: i64) -> Result<Vec<TaskSegmentRecord>, PersistenceError> {
-        let mut stmt = self.connection().prepare(
+        let mut stmt = self.connection().prepare_cached(
             "SELECT task_id, segment_index, range_start, range_end, current_cursor, status, worker_id, verified_intervals
              FROM task_segments WHERE task_id = ?1 ORDER BY segment_index ASC",
         )?;
