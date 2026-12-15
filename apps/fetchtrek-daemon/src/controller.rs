@@ -549,6 +549,16 @@ impl TaskController {
             .clone()
     }
 
+    /// Ensures in-memory session cleanup completes before SQLite publishes a terminal/paused state.
+    pub(crate) async fn finish_session_with<F>(self: &Arc<Self>, task_id: i64, db_op: F)
+    where
+        F: FnOnce(&Database) -> Result<(), PersistenceError> + Send + 'static,
+    {
+        self.active_sessions.write().await.remove(&task_id);
+        let _ = self.run_db(db_op).await;
+        self.check_and_start_next_queued().await;
+    }
+
     pub async fn add_task(
         self: &Arc<Self>,
         url: &str,
@@ -796,6 +806,7 @@ impl TaskController {
 
             // Media stream routing (HLS / MPEG-DASH)
             if task.protocol == "hls" || task.protocol == "dash" {
+                let mut sessions = self_clone.active_sessions.write().await;
                 let join_handle = crate::media_controller::start_media_stream_download(
                     &self_clone,
                     task.clone(),
@@ -821,17 +832,13 @@ impl TaskController {
                     join_handle: Some(join_handle),
                 };
 
-                self_clone
-                    .active_sessions
-                    .write()
-                    .await
-                    .insert(task_id, session);
-
+                sessions.insert(task_id, session);
                 return Ok(());
             }
 
             // BitTorrent session routing
             if task.protocol == "bittorrent" {
+                let mut sessions = self_clone.active_sessions.write().await;
                 let join_handle = crate::torrent_controller::start_torrent_download(
                     &self_clone,
                     task.clone(),
@@ -856,12 +863,7 @@ impl TaskController {
                     join_handle: Some(join_handle),
                 };
 
-                self_clone
-                    .active_sessions
-                    .write()
-                    .await
-                    .insert(task_id, session);
-
+                sessions.insert(task_id, session);
                 return Ok(());
             }
 
@@ -951,6 +953,7 @@ impl TaskController {
             let context_for_session = Arc::clone(&task_context);
             let cursors_sync_clone = Arc::clone(&session_cursors);
 
+            let mut http_sessions = self_clone.active_sessions.write().await;
             let join_handle = tokio::spawn(async move {
                 // Progress & SQLite checkpoint ticker (1,000ms cadence via spawn_blocking)
                 let progress_controller = Arc::clone(&controller_clone);
@@ -1104,20 +1107,14 @@ impl TaskController {
                 if let Err(err) = transfer_result {
                     if !was_cancelled {
                         let err_msg = err.to_string();
-                        let _ = controller_clone
-                            .run_db(move |db| {
-                                db.update_task_failure(task_id, TaskState::Failed, &err_msg)
-                            })
-                            .await;
                         if staging_clone.exists() {
                             let _ = tokio::fs::remove_file(&staging_clone).await;
                         }
                         controller_clone
-                            .active_sessions
-                            .write()
-                            .await
-                            .remove(&task_id);
-                        controller_clone.check_and_start_next_queued().await;
+                            .finish_session_with(task_id, move |db| {
+                                db.update_task_failure(task_id, TaskState::Failed, &err_msg)
+                            })
+                            .await;
                         return Err(err);
                     }
                 } else if !was_cancelled {
@@ -1158,17 +1155,11 @@ impl TaskController {
                             "[fetchtrek-daemon] Task {} finalization failed: {}",
                             task_id, err_msg
                         );
-                        let _ = controller_clone
-                            .run_db(move |db| {
+                        controller_clone
+                            .finish_session_with(task_id, move |db| {
                                 db.update_task_failure(task_id, TaskState::Failed, &err_msg)
                             })
                             .await;
-                        controller_clone
-                            .active_sessions
-                            .write()
-                            .await
-                            .remove(&task_id);
-                        controller_clone.check_and_start_next_queued().await;
                         return Err(err);
                     }
 
@@ -1195,8 +1186,8 @@ impl TaskController {
                                 .collect()
                         });
 
-                    let _ = controller_clone
-                        .run_db(move |db| {
+                    controller_clone
+                        .finish_session_with(task_id, move |db| {
                             if let Some(ref segs) = final_segments {
                                 db.save_segments(task_id, segs)?;
                             }
@@ -1204,6 +1195,7 @@ impl TaskController {
                             db.update_task_status(task_id, TaskState::Completed)
                         })
                         .await;
+                    return Ok(());
                 }
 
                 if was_cancelled {
@@ -1230,21 +1222,22 @@ impl TaskController {
                             })
                             .collect();
 
-                        let _ = controller_clone
-                            .run_db(move |db| {
+                        controller_clone
+                            .finish_session_with(task_id, move |db| {
                                 db.save_segments(task_id, &updated_segs)?;
                                 db.checkpoint_progress(task_id, total_rewound_downloaded, &[])?;
                                 db.update_task_status(task_id, TaskState::Paused)
                             })
                             .await;
                     } else {
-                        let _ = controller_clone
-                            .run_db(move |db| {
+                        controller_clone
+                            .finish_session_with(task_id, move |db| {
                                 db.checkpoint_progress(task_id, 0, &[])?;
                                 db.update_task_status(task_id, TaskState::Paused)
                             })
                             .await;
                     }
+                    return Ok(());
                 }
 
                 controller_clone
@@ -1272,11 +1265,8 @@ impl TaskController {
                 join_handle: Some(join_handle),
             };
 
-            self_clone
-                .active_sessions
-                .write()
-                .await
-                .insert(task_id, session);
+            http_sessions.insert(task_id, session);
+            drop(http_sessions);
 
             Ok(())
         })
@@ -1308,9 +1298,14 @@ impl TaskController {
             sessions.remove(&task_id);
         }
 
-        // Rewind segment cursors by configured safety window and persist Paused
+        // Rewind segment cursors by configured safety window and persist Paused (unless already terminal)
         let rewind_bytes = self.cursor_rewind_bytes.load(Ordering::Acquire);
         self.run_db(move |db| {
+            if let Some(current) = db.get_task_by_id(task_id)? {
+                if matches!(current.status, TaskState::Completed | TaskState::Failed) {
+                    return Ok(());
+                }
+            }
             let segments = db.get_segments(task_id)?;
             let mut total_rewound_downloaded = 0u64;
             let checkpoints: Vec<SegmentCheckpoint> = segments

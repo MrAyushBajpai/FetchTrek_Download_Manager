@@ -106,9 +106,18 @@ pub fn start_torrent_download(
     active_connections: Arc<AtomicUsize>,
 ) -> JoinHandle<Result<(), DaemonError>> {
     let controller_clone = Arc::clone(controller);
+    let controller_for_err = Arc::clone(controller);
+    let task_id_for_err = task.id;
 
     tokio::spawn(async move {
+        let res: Result<(), DaemonError> = async {
         if *cancel_rx.borrow() {
+            let id = task.id;
+            controller_clone
+                .finish_session_with(id, move |db| {
+                    db.update_task_status(id, TaskState::Paused)
+                })
+                .await;
             return Ok(());
         }
 
@@ -174,11 +183,12 @@ pub fn start_torrent_download(
         downloaded_bytes.store(already_downloaded, Ordering::Release);
 
         if picker.is_all_completed() {
-            let db = controller_clone
-                .database
-                .lock()
-                .map_err(|e| DaemonError::Internal(e.to_string()))?;
-            let _ = db.update_task_status(task.id, TaskState::Completed);
+            let id = task.id;
+            controller_clone
+                .finish_session_with(id, move |db| {
+                    db.update_task_status(id, TaskState::Completed)
+                })
+                .await;
             return Ok(());
         }
 
@@ -308,14 +318,15 @@ pub fn start_torrent_download(
                                                             p_guard.is_all_completed()
                                                         };
 
-                                                        // Broadcast Have to peers
-                                                        let have_msg = PeerMessage::Have { piece_index: index };
-                                                        let peers = connected_peers_clone.read().await;
-                                                        for tx in peers.values() {
-                                                            let _ = tx.send(have_msg.clone()).await;
+                                                        if is_done {
+                                                            controller_for_worker
+                                                                .active_sessions
+                                                                .write()
+                                                                .await
+                                                                .remove(&task_id);
                                                         }
 
-                                                        // Persist completed segment in DB
+                                                        // Persist completed segment (and terminal status atomically on last piece)
                                                         let p_offset = index as u64 * meta_clone.piece_length as u64;
                                                         let p_len = full_piece.len() as u64;
                                                         let seg = TaskSegmentRecord::new(
@@ -338,6 +349,16 @@ pub fn start_torrent_download(
                                                             );
                                                             if is_done {
                                                                 let _ = db.update_task_status(task_id, TaskState::Completed);
+                                                            }
+                                                        }
+
+                                                        // Flush Have directly on this peer connection and enqueue for other peers
+                                                        let have_msg = PeerMessage::Have { piece_index: index };
+                                                        let _ = conn.send(&have_msg).await;
+                                                        let peers = connected_peers_clone.read().await;
+                                                        for (addr, tx) in peers.iter() {
+                                                            if *addr != peer_addr {
+                                                                let _ = tx.send(have_msg.clone()).await;
                                                             }
                                                         }
                                                     }
@@ -441,14 +462,6 @@ pub fn start_torrent_download(
                     };
 
                     if is_complete {
-                        {
-                            let db = controller_clone
-                                .database
-                                .lock()
-                                .map_err(|e| DaemonError::Internal(e.to_string()))?;
-                            let _ = db.update_task_status(task.id, TaskState::Completed);
-                        }
-
                         // Announce completed event to trackers
                         let complete_req = AnnounceRequest {
                             info_hash: meta.info_hash,
@@ -461,8 +474,18 @@ pub fn start_torrent_download(
                             num_want: Some(0),
                         };
                         let _ = tracker_coord.announce(&complete_req).await;
+                        tokio::task::yield_now().await;
                         speed_bps.store(0, Ordering::Release);
-                        break;
+                        for h in &worker_handles {
+                            h.abort();
+                        }
+                        let id = task.id;
+                        controller_clone
+                            .finish_session_with(id, move |db| {
+                                db.update_task_status(id, TaskState::Completed)
+                            })
+                            .await;
+                        return Ok(());
                     }
 
                     // If all connected peers finished and no blocks are left in flight
@@ -489,16 +512,42 @@ pub fn start_torrent_download(
             };
             let _ = tracker_coord.announce(&stop_req).await;
 
-            let db = controller_clone
-                .database
-                .lock()
-                .map_err(|e| DaemonError::Internal(e.to_string()))?;
-            let _ = db.update_task_status(task.id, TaskState::Paused);
+            speed_bps.store(0, Ordering::Release);
+            for h in worker_handles {
+                h.abort();
+            }
+            let id = task.id;
+            controller_clone
+                .finish_session_with(id, move |db| {
+                    db.update_task_status(id, TaskState::Paused)
+                })
+                .await;
+            return Ok(());
         }
 
         speed_bps.store(0, Ordering::Release);
         for h in worker_handles {
             h.abort();
+        }
+        controller_clone
+            .active_sessions
+            .write()
+            .await
+            .remove(&task.id);
+        controller_clone.check_and_start_next_queued().await;
+
+        Ok(())
+        }
+        .await;
+
+        if let Err(err) = res {
+            let msg = err.to_string();
+            controller_for_err
+                .finish_session_with(task_id_for_err, move |db| {
+                    db.update_task_failure(task_id_for_err, TaskState::Failed, &msg)
+                })
+                .await;
+            return Err(err);
         }
 
         Ok(())

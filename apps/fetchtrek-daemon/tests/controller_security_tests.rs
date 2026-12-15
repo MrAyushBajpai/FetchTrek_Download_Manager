@@ -234,10 +234,18 @@ async fn test_preexisting_file_preserved_on_failure() {
         "Pre-existing user file MUST remain untouched on download failure"
     );
 
-    // 2. Assert staging file was cleaned up on failure
+    // 2. Assert staging file was deleted and active session removed on failure
     assert!(
         !staging_file.exists(),
         "Staging file (.fetchtrek_temp_*) MUST be deleted on failure"
+    );
+    assert!(
+        !controller
+            .active_sessions
+            .read()
+            .await
+            .contains_key(&task_id),
+        "Failed task MUST be removed from active sessions before Failed is published"
     );
 }
 

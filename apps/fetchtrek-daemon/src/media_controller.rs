@@ -30,9 +30,11 @@ pub fn start_media_stream_download(
     active_connections: Arc<AtomicUsize>,
 ) -> JoinHandle<Result<(), DaemonError>> {
     let controller_clone = Arc::clone(controller);
+    let controller_for_err = Arc::clone(controller);
 
     tokio::spawn(async move {
         let task_id = task.id;
+        let res: Result<(), DaemonError> = async {
         let staging_dir = PathBuf::from(format!(
             "{}.fetchtrek_parts_{}",
             task.destination_path, task_id
@@ -43,6 +45,11 @@ pub fn start_media_stream_download(
         })?;
 
         if *cancel_rx.borrow() {
+            controller_clone
+                .finish_session_with(task_id, move |db| {
+                    db.update_task_status(task_id, TaskState::Paused)
+                })
+                .await;
             return Ok(());
         }
 
@@ -227,21 +234,17 @@ pub fn start_media_stream_download(
 
         // 8. Handle Cancellation vs Error vs Success
         if *cancel_rx.borrow() {
-            if let Ok(db) = controller_clone.database.lock() {
-                let snap = scheduler.snapshot();
-                let _ = db.update_task_status(task_id, TaskState::Paused);
-                let _ = db.checkpoint_progress(task_id, snap.downloaded_bytes, &[]);
-            }
+            let snap = scheduler.snapshot();
+            controller_clone
+                .finish_session_with(task_id, move |db| {
+                    db.checkpoint_progress(task_id, snap.downloaded_bytes, &[])?;
+                    db.update_task_status(task_id, TaskState::Paused)
+                })
+                .await;
             return Ok(());
         }
 
-        if let Err(e) = run_result {
-            let msg = format!("Media ingestion failed: {e}");
-            if let Ok(db) = controller_clone.database.lock() {
-                let _ = db.update_task_failure(task_id, TaskState::FatalError, &msg);
-            }
-            return Err(DaemonError::Internal(msg));
-        }
+        run_result.map_err(|e| DaemonError::Internal(format!("Media ingestion failed: {e}")))?;
 
         // 9. Container Assembly
         let is_fmp4 = has_init
@@ -278,17 +281,27 @@ pub fn start_media_stream_download(
         downloaded_bytes.store(summary.total_bytes, Ordering::Release);
         speed_bps.store(0, Ordering::Release);
 
-        if let Ok(db) = controller_clone.database.lock() {
-            let _ = db.checkpoint_progress(task_id, summary.total_bytes, &[]);
-            let _ = db.update_task_status(task_id, TaskState::Completed);
-        }
-
+        let total_assembled = summary.total_bytes;
         controller_clone
-            .active_sessions
-            .write()
-            .await
-            .remove(&task_id);
-        controller_clone.check_and_start_next_queued().await;
+            .finish_session_with(task_id, move |db| {
+                db.checkpoint_progress(task_id, total_assembled, &[])?;
+                db.update_task_status(task_id, TaskState::Completed)
+            })
+            .await;
+
+        Ok(())
+        }
+        .await;
+
+        if let Err(err) = res {
+            let msg = err.to_string();
+            controller_for_err
+                .finish_session_with(task_id, move |db| {
+                    db.update_task_failure(task_id, TaskState::FatalError, &msg)
+                })
+                .await;
+            return Err(err);
+        }
 
         Ok(())
     })
