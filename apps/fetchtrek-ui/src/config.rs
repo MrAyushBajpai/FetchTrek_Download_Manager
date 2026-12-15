@@ -31,7 +31,6 @@ pub struct UserSettingsData {
     pub theme_mode: i32, // 0: Auto, 1: Dark, 2: Light, 3: AMOLED Black
     #[serde(default)]
     pub reduce_motion: bool,
-    pub start_on_boot: bool,
     pub minimize_to_tray: bool,
     pub show_notifications: bool,
     pub default_download_path: String,
@@ -50,7 +49,6 @@ impl Default for UserSettingsData {
         Self {
             theme_mode: 1, // Dark
             reduce_motion: false,
-            start_on_boot: false,
             minimize_to_tray: true,
             show_notifications: true,
             default_download_path,

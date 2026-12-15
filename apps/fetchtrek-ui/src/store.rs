@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use fetchtrek_ipc::{TaskProgress, TaskSummary, TelemetrySnapshot};
+use fetchtrek_ipc::{SegmentProgress, TaskProgress, TaskSummary, TelemetrySnapshot};
 use fetchtrek_types::TaskState;
 use slint::{Model, SharedString, VecModel};
 
@@ -156,6 +156,8 @@ pub struct TaskModelRecord {
     pub is_selected: bool,
     pub speed_history: [u64; 60],
     pub speed_idx: usize,
+    pub last_error: Option<String>,
+    pub segments: Vec<SegmentProgress>,
 }
 
 impl TaskModelRecord {
@@ -177,6 +179,8 @@ impl TaskModelRecord {
             is_selected: false,
             speed_history: [0; 60],
             speed_idx: 0,
+            last_error: None,
+            segments: Vec::new(),
         }
     }
 
@@ -209,6 +213,30 @@ impl TaskModelRecord {
                 }],
                 Vec::new(),
             );
+        }
+
+        if !self.segments.is_empty() {
+            let chunks: Vec<ChunkSlice> = self
+                .segments
+                .iter()
+                .map(|s| ChunkSlice {
+                    start_ratio: s.start_ratio.clamp(0.0, 1.0),
+                    width_ratio: s.width_ratio.clamp(0.0, 1.0),
+                    is_verified: s.is_verified,
+                })
+                .collect();
+            let cursors: Vec<WorkerCursor> = if self.status == TaskState::Transferring {
+                self.segments
+                    .iter()
+                    .filter(|s| !s.is_verified)
+                    .map(|s| WorkerCursor {
+                        position_ratio: (s.start_ratio + s.width_ratio).clamp(0.0, 1.0),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            return (chunks, cursors);
         }
 
         let num_conns = self.connection_count.max(1);
@@ -274,6 +302,7 @@ pub struct TaskStore {
     pub selected_task_id: Option<i64>,
     pub active_filter: String,
     pub search_query: String,
+    pub notifications_enabled: bool,
 }
 
 pub fn find_row_index(slint_model: &VecModel<TaskRowData>, id: i64) -> Option<usize> {
@@ -297,6 +326,7 @@ impl TaskStore {
             selected_task_id: None,
             active_filter: "all".to_string(),
             search_query: String::new(),
+            notifications_enabled: true,
         }
     }
 
@@ -397,6 +427,7 @@ impl TaskStore {
             let file_type = extract_file_type(&summary.filename);
 
             if let Some(existing) = self.tasks.get_mut(&summary.id) {
+                let was_completed = existing.status == TaskState::Completed;
                 existing.filename = summary.filename;
                 existing.file_type = file_type;
                 existing.protocol = if summary.protocol.is_empty() {
@@ -412,8 +443,21 @@ impl TaskStore {
                 existing.downloaded_bytes = summary.downloaded_bytes;
                 existing.speed_bps = summary.speed_bps;
                 existing.status = summary.status;
+                existing.last_error = summary.last_error;
+                if !summary.segments.is_empty() || summary.status != TaskState::Transferring {
+                    existing.segments = summary.segments;
+                    if !existing.segments.is_empty() {
+                        existing.connection_count = existing.segments.len();
+                    }
+                }
                 if summary.speed_bps > 0 {
                     existing.push_speed(summary.speed_bps);
+                }
+                if !was_completed
+                    && existing.status == TaskState::Completed
+                    && self.notifications_enabled
+                {
+                    crate::tray::show_completion_toast("Download Complete", &existing.filename);
                 }
             } else {
                 let protocol = if summary.protocol.is_empty() {
@@ -421,6 +465,7 @@ impl TaskStore {
                 } else {
                     summary.protocol
                 };
+                let conn_count = summary.segments.len().max(4);
                 let mut record = TaskModelRecord {
                     id: summary.id,
                     filename: summary.filename,
@@ -428,7 +473,7 @@ impl TaskStore {
                     protocol,
                     source_url: summary.url,
                     destination_path: summary.destination_path,
-                    connection_count: 4,
+                    connection_count: conn_count,
                     total_bytes: summary.total_bytes,
                     downloaded_bytes: summary.downloaded_bytes,
                     speed_bps: summary.speed_bps,
@@ -436,6 +481,8 @@ impl TaskStore {
                     is_selected: false,
                     speed_history: [0; 60],
                     speed_idx: 0,
+                    last_error: summary.last_error,
+                    segments: summary.segments,
                 };
                 if record.speed_bps > 0 {
                     record.push_speed(record.speed_bps);
@@ -483,6 +530,15 @@ impl TaskStore {
                 record.downloaded_bytes = p.downloaded_bytes;
                 record.speed_bps = p.speed_bps;
                 record.status = p.status;
+                if p.active_connections > 0 {
+                    record.connection_count = p.active_connections as usize;
+                }
+                if !p.segments.is_empty() {
+                    record.segments = p.segments.clone();
+                }
+                if matches!(p.status, TaskState::Transferring | TaskState::Completed) {
+                    record.last_error = None;
+                }
                 record.push_speed(p.speed_bps);
 
                 if old_status != p.status {
@@ -524,6 +580,10 @@ impl TaskStore {
         record.downloaded_bytes = p.downloaded_bytes;
         record.speed_bps = p.speed_bps;
         record.status = p.status;
+        if p.active_connections > 0 {
+            record.connection_count = p.active_connections as usize;
+        }
+        record.segments = p.segments.clone();
         record.push_speed(p.speed_bps);
 
         self.id_order.push(p.task_id);
@@ -686,6 +746,11 @@ impl TaskStore {
                     cursors: Rc::new(VecModel::from(cursors)).into(),
                     speed_history: Rc::new(VecModel::from(speed_history)).into(),
                     peak_speed_formatted: SharedString::from(peak_speed_formatted),
+                    last_error: record
+                        .last_error
+                        .as_deref()
+                        .map(SharedString::from)
+                        .unwrap_or_default(),
                 };
 
                 window.set_inspector_details(details);
@@ -712,6 +777,7 @@ impl TaskStore {
             cursors: Rc::new(VecModel::default()).into(),
             speed_history: Rc::new(VecModel::default()).into(),
             peak_speed_formatted: SharedString::from("--"),
+            last_error: SharedString::default(),
         });
     }
 

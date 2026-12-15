@@ -25,6 +25,7 @@ export struct InspectorDetails {
     cursors: [WorkerCursor],
     speed_history: [float],
     peak_speed_formatted: string,
+    last_error: string,
 }
 
 component InspectorTile inherits Rectangle {
@@ -126,7 +127,7 @@ export component Inspector inherits Rectangle {
     callback inspector_cancel_clicked(string);
 
     background: DesignTokens.surface-sidebar;
-    height: root.is_expanded ? 276px : 38px;
+    height: root.is_expanded ? ((root.details.has_selection && root.details.last_error != "") ? 316px : 276px) : 38px;
     clip: true;
 
     animate height {
@@ -488,6 +489,40 @@ export component Inspector inherits Rectangle {
                         SpeedChart {
                             points: root.details.speed_history;
                             peak_speed: root.details.peak_speed_formatted;
+                        }
+                    }
+                }
+
+                // Diagnostic Error Callout when task failed
+                if root.details.last_error != "" : Rectangle {
+                    height: 30px;
+                    border-radius: 6px;
+                    background: DesignTokens.status-red.with-alpha(DesignTokens.is_light ? 0.10 : 0.14);
+                    border-width: 1px;
+                    border-color: DesignTokens.status-red.with-alpha(0.35);
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 7px;
+
+                        VerticalLayout {
+                            alignment: center;
+                            VectorIcon {
+                                name: "alert";
+                                icon_color: DesignTokens.status-red;
+                                icon_size: 13px;
+                            }
+                        }
+
+                        Text {
+                            horizontal-stretch: 1.0;
+                            text: root.details.last_error;
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: DesignTokens.status-red;
+                            overflow: elide;
+                            vertical-alignment: center;
                         }
                     }
                 }

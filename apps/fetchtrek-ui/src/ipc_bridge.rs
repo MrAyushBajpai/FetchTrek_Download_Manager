@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use fetchtrek_ipc::{
@@ -11,6 +11,7 @@ use slint::SharedString;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 
+use crate::config::UserSettingsData;
 use crate::store::with_store_mut;
 use crate::MainWindow;
 
@@ -33,6 +34,12 @@ pub enum UiCommand {
         delete_file: bool,
     },
     SetSpeedLimit(u64),
+    UpdateConfig {
+        max_active_tasks: usize,
+        cursor_rewind_kb: u32,
+        sparse_preallocation: bool,
+        global_speed_limit_bps: u64,
+    },
     PauseAll,
     ResumeAll,
 }
@@ -42,7 +49,10 @@ pub struct IpcBridgeHandle {
     pub command_tx: mpsc::Sender<UiCommand>,
 }
 
-pub fn start_ipc_bridge(weak_window: slint::Weak<MainWindow>) -> IpcBridgeHandle {
+pub fn start_ipc_bridge(
+    weak_window: slint::Weak<MainWindow>,
+    settings_ref: Arc<RwLock<UserSettingsData>>,
+) -> IpcBridgeHandle {
     let (command_tx, command_rx) = mpsc::channel(64);
     let handle = IpcBridgeHandle { command_tx };
 
@@ -54,7 +64,7 @@ pub fn start_ipc_bridge(weak_window: slint::Weak<MainWindow>) -> IpcBridgeHandle
                 .build()
                 .expect("Failed to build Tokio runtime for IPC bridge");
 
-            rt.block_on(run_bridge_worker(weak_window, command_rx));
+            rt.block_on(run_bridge_worker(weak_window, settings_ref, command_rx));
         })
         .expect("Failed to spawn IPC bridge background thread");
 
@@ -98,6 +108,7 @@ async fn request_task_list(
 
 async fn run_bridge_worker(
     weak_window: slint::Weak<MainWindow>,
+    settings_ref: Arc<RwLock<UserSettingsData>>,
     mut command_rx: mpsc::Receiver<UiCommand>,
 ) {
     let endpoint = fetchtrek_ipc::default_endpoint();
@@ -112,6 +123,25 @@ async fn run_bridge_worker(
                 backoff = Duration::from_millis(500);
                 set_ui_daemon_status(&weak_window, "Connected");
                 let mut known_active_ids: HashSet<i64> = HashSet::new();
+
+                // Synchronize engine config on each daemon connect/reconnect
+                let sync_req = settings_ref.read().ok().map(|s| IpcRequest::UpdateConfig {
+                    max_active_tasks: s.max_active_tasks.clamp(1, 16) as usize,
+                    cursor_rewind_kb: s.cursor_rewind_kb.max(0) as u32,
+                    sparse_preallocation: s.sparse_preallocation,
+                    global_speed_limit_bps: (s.global_speed_limit_mb.max(0) as u64) * 1024 * 1024,
+                });
+                if let Some(req) = sync_req {
+                    let corr = correlation_gen.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(frame) = encode_request(&req, corr) {
+                        if stream.write_frame(&frame).await.is_err() {
+                            set_ui_daemon_status(&weak_window, "Disconnected");
+                            sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_millis(4000));
+                            continue;
+                        }
+                    }
+                }
 
                 // Request initial task list
                 if !request_task_list(&mut stream, &correlation_gen).await {
@@ -244,6 +274,17 @@ async fn handle_ui_command(
         UiCommand::SetSpeedLimit(bytes_per_sec) => {
             vec![IpcRequest::SetSpeedLimit { bytes_per_sec }]
         }
+        UiCommand::UpdateConfig {
+            max_active_tasks,
+            cursor_rewind_kb,
+            sparse_preallocation,
+            global_speed_limit_bps,
+        } => vec![IpcRequest::UpdateConfig {
+            max_active_tasks,
+            cursor_rewind_kb,
+            sparse_preallocation,
+            global_speed_limit_bps,
+        }],
         UiCommand::PauseAll => vec![],
         UiCommand::ResumeAll => vec![],
     };

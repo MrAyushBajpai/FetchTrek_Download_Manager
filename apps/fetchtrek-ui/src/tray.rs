@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +18,8 @@ mod windows_impl {
     use std::thread;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
+        NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -33,6 +35,17 @@ mod windows_impl {
     const MENU_PAUSE_ALL: usize = 102;
     const MENU_RESUME_ALL: usize = 103;
     const MENU_QUIT: usize = 104;
+
+    static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+    fn copy_wide_slice(dst: &mut [u16], text: &str) {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let copy_len = wide.len().min(dst.len().saturating_sub(1));
+        dst[..copy_len].copy_from_slice(&wide[..copy_len]);
+        if copy_len < dst.len() {
+            dst[copy_len] = 0;
+        }
+    }
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -145,10 +158,9 @@ mod windows_impl {
                 nid.hIcon = icon;
 
                 let tip = "FetchTrek Download Manager";
-                let tip_w: Vec<u16> = tip.encode_utf16().collect();
-                let copy_len = tip_w.len().min(nid.szTip.len() - 1);
-                nid.szTip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
+                copy_wide_slice(&mut nid.szTip, tip);
 
+                TRAY_HWND.store(hwnd as isize, Ordering::Release);
                 Shell_NotifyIconW(NIM_ADD, &nid);
 
                 let mut msg: MSG = std::mem::zeroed();
@@ -157,10 +169,29 @@ mod windows_impl {
                     DispatchMessageW(&msg);
                 }
 
+                TRAY_HWND.store(0, Ordering::Release);
                 Shell_NotifyIconW(NIM_DELETE, &nid);
                 DestroyWindow(hwnd);
             })
             .expect("Failed to start tray thread");
+    }
+
+    pub fn notify_info(title: &str, body: &str) {
+        let raw_hwnd = TRAY_HWND.load(Ordering::Acquire);
+        if raw_hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = raw_hwnd as HWND;
+            nid.uID = 1;
+            nid.uFlags = NIF_INFO;
+            nid.dwInfoFlags = NIIF_INFO;
+            copy_wide_slice(&mut nid.szInfoTitle, title);
+            copy_wide_slice(&mut nid.szInfo, body);
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
     }
 }
 
@@ -173,5 +204,18 @@ where
     #[cfg(target_os = "windows")]
     {
         windows_impl::start_tray_thread();
+    }
+}
+
+/// Displays a native OS tray balloon notification when a download finishes.
+pub fn show_completion_toast(title: &str, body: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::notify_info(title, body);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, body);
     }
 }

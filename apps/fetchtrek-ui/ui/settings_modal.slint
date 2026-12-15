@@ -4,7 +4,6 @@ import { VectorIcon } from "icons.slint";
 export struct UserSettingsData {
     theme_mode: int, // 0: Auto, 1: Dark, 2: Light, 3: AMOLED Black
     reduce_motion: bool,
-    start_on_boot: bool,
     minimize_to_tray: bool,
     show_notifications: bool,
     default_download_path: string,
@@ -408,7 +407,6 @@ export component PreferencesModal inherits Rectangle {
     in-out property <UserSettingsData> settings: {
         theme_mode: 1,
         reduce_motion: false,
-        start_on_boot: false,
         minimize_to_tray: true,
         show_notifications: true,
         default_download_path: "C:\\Downloads",
@@ -717,12 +715,6 @@ export component PreferencesModal inherits Rectangle {
                                         color: DesignTokens.text-secondary;
                                     }
                                 }
-                            }
-
-                            CheckboxRow {
-                                checked <=> root.settings.start_on_boot;
-                                label: "Start FetchTrek minimized on system boot";
-                                description: "Launches headless daemon in background on logon";
                             }
 
                             CheckboxRow {

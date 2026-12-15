@@ -25,6 +25,8 @@ fn create_initial_mock_summaries() -> Vec<TaskSummary> {
             status: TaskState::Transferring,
             progress_percent: 65.2,
             protocol: "http".to_string(),
+            last_error: None,
+            segments: Vec::new(),
         },
         TaskSummary {
             id: 2,
@@ -38,6 +40,8 @@ fn create_initial_mock_summaries() -> Vec<TaskSummary> {
             status: TaskState::Transferring,
             progress_percent: 28.0,
             protocol: "http".to_string(),
+            last_error: None,
+            segments: Vec::new(),
         },
         TaskSummary {
             id: 3,
@@ -51,6 +55,8 @@ fn create_initial_mock_summaries() -> Vec<TaskSummary> {
             status: TaskState::Paused,
             progress_percent: 45.0,
             protocol: "http".to_string(),
+            last_error: None,
+            segments: Vec::new(),
         },
         TaskSummary {
             id: 4,
@@ -64,6 +70,8 @@ fn create_initial_mock_summaries() -> Vec<TaskSummary> {
             status: TaskState::Queued,
             progress_percent: 0.0,
             protocol: "http".to_string(),
+            last_error: None,
+            segments: Vec::new(),
         },
         TaskSummary {
             id: 5,
@@ -78,6 +86,8 @@ fn create_initial_mock_summaries() -> Vec<TaskSummary> {
             status: TaskState::Completed,
             progress_percent: 100.0,
             protocol: "http".to_string(),
+            last_error: None,
+            segments: Vec::new(),
         },
     ]
 }
@@ -86,7 +96,6 @@ fn to_slint_settings(s: &config::UserSettingsData) -> UserSettingsData {
     UserSettingsData {
         theme_mode: s.theme_mode,
         reduce_motion: s.reduce_motion,
-        start_on_boot: s.start_on_boot,
         minimize_to_tray: s.minimize_to_tray,
         show_notifications: s.show_notifications,
         default_download_path: s.default_download_path.clone().into(),
@@ -136,6 +145,10 @@ fn apply_ui_settings(win: &MainWindow, settings: &config::UserSettingsData) {
     win.global::<DesignTokens>()
         .set_reduce_motion(settings.reduce_motion);
     win.set_table_column_widths(to_slint_column_widths(&settings.column_widths));
+    let notify = settings.show_notifications;
+    with_store_mut(|st| {
+        st.notifications_enabled = notify;
+    });
 }
 
 fn non_empty_opt(s: &str) -> Option<String> {
@@ -287,12 +300,7 @@ fn main() -> Result<(), slint::PlatformError> {
         main_window.set_show_settings_modal(true);
     }
 
-    let bridge = ipc_bridge::start_ipc_bridge(main_window.as_weak());
-    if initial_settings.global_speed_limit_mb > 0 {
-        let _ = bridge.command_tx.try_send(UiCommand::SetSpeedLimit(
-            (initial_settings.global_speed_limit_mb as u64) * 1024 * 1024,
-        ));
-    }
+    let bridge = ipc_bridge::start_ipc_bridge(main_window.as_weak(), current_settings.clone());
 
     // Initialize System Tray
     {
@@ -745,7 +753,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 let updated = config::UserSettingsData {
                     theme_mode: data.theme_mode,
                     reduce_motion: data.reduce_motion,
-                    start_on_boot: data.start_on_boot,
                     minimize_to_tray: data.minimize_to_tray,
                     show_notifications: data.show_notifications,
                     default_download_path: data.default_download_path.to_string(),
@@ -757,8 +764,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     column_widths: existing_column_widths,
                 };
                 apply_ui_settings(&win, &updated);
-                let bytes_per_sec = (updated.global_speed_limit_mb as u64) * 1024 * 1024;
-                let _ = cmd_tx.try_send(UiCommand::SetSpeedLimit(bytes_per_sec));
+                let _ = cmd_tx.try_send(UiCommand::UpdateConfig {
+                    max_active_tasks: updated.max_active_tasks as usize,
+                    cursor_rewind_kb: updated.cursor_rewind_kb.max(0) as u32,
+                    sparse_preallocation: updated.sparse_preallocation,
+                    global_speed_limit_bps: (updated.global_speed_limit_mb as u64) * 1024 * 1024,
+                });
                 let _ = config::save_settings(&updated);
                 if let Ok(mut lock) = settings_ref.write() {
                     *lock = updated;

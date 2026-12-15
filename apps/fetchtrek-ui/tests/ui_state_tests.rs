@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use fetchtrek_ipc::{IpcResponse, TaskProgress, TaskSummary, TelemetrySnapshot};
+use fetchtrek_ipc::{IpcResponse, SegmentProgress, TaskProgress, TaskSummary, TelemetrySnapshot};
 use fetchtrek_types::TaskState;
 use fetchtrek_ui::clipboard::{
     inspect_clipboard_for_url, read_clipboard_text, write_clipboard_text,
@@ -31,6 +31,8 @@ fn make_test_summaries() -> Vec<TaskSummary> {
             status: TaskState::Transferring,
             progress_percent: 65.2,
             protocol: "http".to_string(),
+            last_error: None,
+            segments: Vec::new(),
         },
         TaskSummary {
             id: 2,
@@ -44,6 +46,8 @@ fn make_test_summaries() -> Vec<TaskSummary> {
             status: TaskState::Paused,
             progress_percent: 28.0,
             protocol: "http".to_string(),
+            last_error: None,
+            segments: Vec::new(),
         },
         TaskSummary {
             id: 3,
@@ -57,6 +61,8 @@ fn make_test_summaries() -> Vec<TaskSummary> {
             status: TaskState::Completed,
             progress_percent: 100.0,
             protocol: "http".to_string(),
+            last_error: None,
+            segments: Vec::new(),
         },
         TaskSummary {
             id: 4,
@@ -70,6 +76,8 @@ fn make_test_summaries() -> Vec<TaskSummary> {
             status: TaskState::FatalError,
             progress_percent: 0.0,
             protocol: "http".to_string(),
+            last_error: None,
+            segments: Vec::new(),
         },
     ]
 }
@@ -256,6 +264,7 @@ fn test_apply_telemetry_updates_total_bytes_progress_eta_and_chunks() {
             speed_bps: 100,
             active_connections: 4,
             status: TaskState::Transferring,
+            segments: Vec::new(),
         }],
     };
 
@@ -340,6 +349,7 @@ fn test_detect_missing_active_tasks() {
             speed_bps: 100,
             active_connections: 4,
             status: TaskState::Transferring,
+            segments: Vec::new(),
         }],
     };
     assert!(!detect_missing_active_tasks(&active_ids, &still_active));
@@ -455,6 +465,7 @@ fn test_remove_task_and_post_cancel_sync_drops_stale_telemetry_and_failed_tasks(
             speed_bps: 1024,
             active_connections: 4,
             status: TaskState::Transferring,
+            segments: Vec::new(),
         }],
     };
     store.apply_telemetry(&in_flight_snapshot, &window);
@@ -675,4 +686,70 @@ fn test_column_widths_persistence_and_auto_fit() {
         + clamped.eta
         + clamped.actions;
     assert!(sum <= avail_w - 160.0 + 0.01);
+}
+
+#[test]
+fn test_real_segments_and_last_error_inspector_projection() {
+    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
+        Ok(Ok(w)) => w,
+        Ok(Err(_)) | Err(_) => return,
+    };
+    let model = Rc::new(VecModel::<TaskRowData>::default());
+    let mut store = TaskStore::new(model);
+    store.notifications_enabled = false;
+
+    let mut summaries = make_test_summaries();
+    summaries[3].last_error = Some("HTTP 403 Forbidden".to_string());
+    summaries[0].segments = vec![
+        SegmentProgress {
+            start_ratio: 0.0,
+            width_ratio: 0.5,
+            is_verified: true,
+        },
+        SegmentProgress {
+            start_ratio: 0.5,
+            width_ratio: 0.15,
+            is_verified: false,
+        },
+    ];
+    store.set_initial_tasks(summaries, &window);
+
+    // Asymmetric segments from telemetry/summary replace uniform synthetic slices
+    store.focus_task(1, &window);
+    let details = window.get_inspector_details();
+    assert_eq!(details.chunks.row_count(), 2);
+    assert!((details.chunks.row_data(0).unwrap().width_ratio - 0.5).abs() < 0.001);
+    assert!((details.chunks.row_data(1).unwrap().width_ratio - 0.15).abs() < 0.001);
+    assert_eq!(details.cursors.row_count(), 1);
+    assert!((details.cursors.row_data(0).unwrap().position_ratio - 0.65).abs() < 0.001);
+
+    // Failed task exposes diagnostic error message in Inspector
+    store.focus_task(4, &window);
+    assert_eq!(
+        window.get_inspector_details().last_error.as_str(),
+        "HTTP 403 Forbidden"
+    );
+
+    // Resuming clears stale last_error immediately upon active telemetry
+    let resumed_snap = TelemetrySnapshot {
+        timestamp_ms: 999,
+        global_download_speed_bps: 1024,
+        global_upload_speed_bps: 0,
+        active_task_count: 1,
+        tasks: vec![TaskProgress {
+            task_id: 4,
+            downloaded_bytes: 1024,
+            total_bytes: 100_000,
+            speed_bps: 1024,
+            active_connections: 1,
+            status: TaskState::Transferring,
+            segments: vec![SegmentProgress {
+                start_ratio: 0.0,
+                width_ratio: 0.01,
+                is_verified: false,
+            }],
+        }],
+    };
+    store.apply_telemetry(&resumed_snap, &window);
+    assert_eq!(window.get_inspector_details().last_error.as_str(), "");
 }
