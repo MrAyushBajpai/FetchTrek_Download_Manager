@@ -176,6 +176,11 @@ async fn test_m1_line_rate_parallel_transfer_and_zero_second_merge() {
     #[cfg(debug_assertions)]
     let _ = throughput_mb_s;
 
+    println!(
+        "[M1 Linerate] {:.2} MB/s in {:?}, finalization {:?}",
+        throughput_mb_s, total_elapsed, summary.finalization_duration
+    );
+
     // 2. 0.00s Merge Invariant Gate (< 15ms wall-clock duration)
     assert!(
         summary.finalization_duration < Duration::from_millis(15),
@@ -260,6 +265,11 @@ async fn test_m1_dynamic_bisection_under_connection_imbalance() {
         .download(config)
         .await
         .expect("imbalanced M1 download must complete via work-stealing bisection");
+
+    println!(
+        "[M1 Imbalanced] finalization {:?}",
+        summary.finalization_duration
+    );
 
     // Verify 0.00s merge delay under work-stealing
     assert!(

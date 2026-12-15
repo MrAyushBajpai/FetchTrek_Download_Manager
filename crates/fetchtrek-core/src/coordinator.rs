@@ -135,6 +135,20 @@ async fn write_slab(
     .map_err(FetchTrekError::Storage)
 }
 
+async fn finalize_target(
+    storage: &dyn AsyncStorage,
+    dest: &Path,
+    handle: Option<Arc<std::fs::File>>,
+    expected_bytes: u64,
+) -> Result<(), FetchTrekError> {
+    let res = match handle.as_ref() {
+        Some(file) => storage.finalize_handle(file, expected_bytes).await,
+        None => storage.finalize_file(dest, expected_bytes).await,
+    };
+    drop(handle);
+    res.map_err(FetchTrekError::Storage)
+}
+
 /// Executes concurrent segmented transfers with dynamic work-stealing bisection,
 /// shared by both `DownloadCoordinator` and daemon `TaskController`.
 #[allow(clippy::too_many_arguments)]
@@ -156,6 +170,40 @@ pub async fn execute_segmented_transfer(
         .open_handle(&dest)
         .await
         .map_err(FetchTrekError::Storage)?;
+    execute_segmented_transfer_with_handle(
+        transport,
+        storage,
+        slab_pool,
+        scheduler,
+        url,
+        dest,
+        context,
+        num_workers,
+        min_split_size,
+        rate_limiter,
+        counters,
+        cancel_rx,
+        file_handle.as_ref(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_segmented_transfer_with_handle(
+    transport: Arc<dyn NetworkTransport>,
+    storage: Arc<dyn AsyncStorage>,
+    slab_pool: Arc<SlabPool>,
+    scheduler: Arc<SegmentScheduler>,
+    url: String,
+    dest: PathBuf,
+    context: SessionContext,
+    num_workers: usize,
+    min_split_size: u64,
+    rate_limiter: Option<Arc<BandwidthLimiter>>,
+    counters: TransferCounters,
+    cancel_rx: watch::Receiver<bool>,
+    file_handle: Option<&Arc<std::fs::File>>,
+) -> Result<(), FetchTrekError> {
     let initial_cursors = scheduler.cursors();
     let worker_count = num_workers.max(1).min(initial_cursors.len().max(1));
     let mut worker_set = tokio::task::JoinSet::new();
@@ -163,7 +211,7 @@ pub async fn execute_segmented_transfer(
     for worker_idx in 0..worker_count {
         let transport = Arc::clone(&transport);
         let storage = Arc::clone(&storage);
-        let file_handle = file_handle.clone();
+        let file_handle = file_handle.cloned();
         let slab_pool = Arc::clone(&slab_pool);
         let scheduler = Arc::clone(&scheduler);
         let bytes_received = Arc::clone(&counters.bytes_received);
@@ -330,7 +378,39 @@ pub async fn execute_single_stream_transfer(
     context: &SessionContext,
     rate_limiter: Option<Arc<BandwidthLimiter>>,
     counters: TransferCounters,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<u64, FetchTrekError> {
+    let file_handle = storage
+        .open_handle(&dest)
+        .await
+        .map_err(FetchTrekError::Storage)?;
+    execute_single_stream_transfer_with_handle(
+        transport,
+        storage,
+        slab_pool,
+        url,
+        dest,
+        context,
+        rate_limiter,
+        counters,
+        cancel_rx,
+        file_handle.as_ref(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_stream_transfer_with_handle(
+    transport: Arc<dyn NetworkTransport>,
+    storage: Arc<dyn AsyncStorage>,
+    slab_pool: Arc<SlabPool>,
+    url: &str,
+    dest: PathBuf,
+    context: &SessionContext,
+    rate_limiter: Option<Arc<BandwidthLimiter>>,
+    counters: TransferCounters,
     mut cancel_rx: watch::Receiver<bool>,
+    file_handle: Option<&Arc<std::fs::File>>,
 ) -> Result<u64, FetchTrekError> {
     struct ConnectionGuard(Arc<AtomicUsize>);
     impl Drop for ConnectionGuard {
@@ -341,10 +421,6 @@ pub async fn execute_single_stream_transfer(
     counters.active_connections.fetch_add(1, Ordering::SeqCst);
     let _guard = ConnectionGuard(Arc::clone(&counters.active_connections));
 
-    let file_handle = storage
-        .open_handle(&dest)
-        .await
-        .map_err(FetchTrekError::Storage)?;
     let mut stream = transport
         .open_stream(url, context)
         .await
@@ -400,7 +476,7 @@ pub async fn execute_single_stream_transfer(
         }
 
         slab.valid_bytes = n;
-        write_slab(storage.as_ref(), file_handle.as_ref(), &dest, offset, slab).await?;
+        write_slab(storage.as_ref(), file_handle, &dest, offset, slab).await?;
 
         offset += n as u64;
         counters
@@ -500,13 +576,22 @@ impl DownloadCoordinator {
             }
             session.apply_event(TaskEvent::SparseCreated)?;
 
+            let file_handle = match self.storage.open_handle(&config.destination).await {
+                Ok(h) => h,
+                Err(e) => {
+                    session.set_state(TaskState::FatalError);
+                    let _ = std::fs::remove_file(&config.destination);
+                    return Err(FetchTrekError::Storage(e));
+                }
+            };
+
             let (_tx, cancel_rx) = watch::channel(false);
             let counters = TransferCounters {
                 bytes_received: Arc::new(AtomicU64::new(0)),
                 bytes_committed: Arc::clone(&session.bytes_ingested),
                 active_connections: Arc::clone(&session.active_connections),
             };
-            let actual_bytes = match execute_single_stream_transfer(
+            let actual_bytes = match execute_single_stream_transfer_with_handle(
                 Arc::clone(&self.transport),
                 Arc::clone(&self.storage),
                 Arc::clone(&self.slab_pool),
@@ -516,11 +601,13 @@ impl DownloadCoordinator {
                 config.rate_limiter.clone(),
                 counters,
                 cancel_rx,
+                file_handle.as_ref(),
             )
             .await
             {
                 Ok(n) => n,
                 Err(e) => {
+                    drop(file_handle);
                     session.set_state(TaskState::FatalError);
                     let _ = std::fs::remove_file(&config.destination);
                     return Err(e);
@@ -529,14 +616,17 @@ impl DownloadCoordinator {
 
             let finalize_start = std::time::Instant::now();
             session.apply_event(TaskEvent::LastByteFlushed)?;
-            if let Err(e) = self
-                .storage
-                .finalize_file(&config.destination, actual_bytes)
-                .await
+            if let Err(e) = finalize_target(
+                self.storage.as_ref(),
+                &config.destination,
+                file_handle,
+                actual_bytes,
+            )
+            .await
             {
                 session.set_state(TaskState::FatalError);
                 let _ = std::fs::remove_file(&config.destination);
-                return Err(FetchTrekError::Storage(e));
+                return Err(e);
             }
             session.apply_event(TaskEvent::DirectFinalize)?;
             return Ok(DownloadSummary {
@@ -598,13 +688,22 @@ impl DownloadCoordinator {
         let num_connections = config.connections.max(1);
         let _ = scheduler.split_initial(num_connections);
 
+        let file_handle = match self.storage.open_handle(&config.destination).await {
+            Ok(h) => h,
+            Err(e) => {
+                session.set_state(TaskState::FatalError);
+                let _ = std::fs::remove_file(&config.destination);
+                return Err(FetchTrekError::Storage(e));
+            }
+        };
+
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let counters = TransferCounters {
             bytes_received: Arc::new(AtomicU64::new(0)),
             bytes_committed: Arc::clone(&session.bytes_ingested),
             active_connections: Arc::clone(&session.active_connections),
         };
-        if let Err(e) = execute_segmented_transfer(
+        if let Err(e) = execute_segmented_transfer_with_handle(
             Arc::clone(&self.transport),
             Arc::clone(&self.storage),
             Arc::clone(&self.slab_pool),
@@ -617,9 +716,11 @@ impl DownloadCoordinator {
             config.rate_limiter.clone(),
             counters,
             cancel_rx,
+            file_handle.as_ref(),
         )
         .await
         {
+            drop(file_handle);
             session.set_state(TaskState::FatalError);
             let _ = std::fs::remove_file(&config.destination);
             return Err(e);
@@ -629,14 +730,17 @@ impl DownloadCoordinator {
         let finalize_start = std::time::Instant::now();
         session.apply_event(TaskEvent::LastByteFlushed)?;
 
-        if let Err(e) = self
-            .storage
-            .finalize_file(&config.destination, total_bytes)
-            .await
+        if let Err(e) = finalize_target(
+            self.storage.as_ref(),
+            &config.destination,
+            file_handle,
+            total_bytes,
+        )
+        .await
         {
             session.set_state(TaskState::FatalError);
             let _ = std::fs::remove_file(&config.destination);
-            return Err(FetchTrekError::Storage(e));
+            return Err(e);
         }
 
         session.apply_event(TaskEvent::DirectFinalize)?;

@@ -43,6 +43,18 @@ pub trait AsyncStorage: Send + Sync + 'static {
         destination: &Path,
         expected_bytes: u64,
     ) -> Result<(), StorageError>;
+    /// Verifies expected byte length via an already-open handle without path re-open overhead.
+    async fn finalize_handle(
+        &self,
+        handle: &Arc<std::fs::File>,
+        expected_bytes: u64,
+    ) -> Result<(), StorageError> {
+        let meta = handle.metadata().map_err(map_io_error)?;
+        if meta.len() != expected_bytes {
+            return Err(StorageError::AllocationFailed);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]

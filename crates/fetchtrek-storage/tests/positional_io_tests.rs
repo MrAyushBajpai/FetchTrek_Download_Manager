@@ -187,6 +187,18 @@ async fn test_finalize_size_mismatch_fails() {
     // Attempt finalize with expected 8,000,000 bytes
     let result = storage.finalize_file(&guard.path, 8_000_000).await;
     assert_eq!(result, Err(StorageError::AllocationFailed));
+
+    // Verify finalize_handle matches and rejects length mismatches without path re-open
+    let handle = storage
+        .open_handle(&guard.path)
+        .await
+        .expect("open_handle")
+        .expect("handle present");
+    assert_eq!(storage.finalize_handle(&handle, REAL_SIZE).await, Ok(()));
+    assert_eq!(
+        storage.finalize_handle(&handle, 8_000_000).await,
+        Err(StorageError::AllocationFailed)
+    );
 }
 
 #[tokio::test]

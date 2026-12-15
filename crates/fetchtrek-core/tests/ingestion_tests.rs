@@ -375,3 +375,122 @@ async fn test_fallback_when_open_handle_returns_none() {
     assert_eq!(summary.total_bytes, payload.len() as u64);
     assert_eq!(std::fs::read(&temp_guard.path).unwrap(), *payload);
 }
+
+#[tokio::test]
+async fn test_single_stream_transfer_and_failure_cleanup_via_handle() {
+    struct SingleStreamTransport {
+        payload: Vec<u8>,
+        fail_mid_stream: bool,
+    }
+    #[async_trait]
+    impl NetworkTransport for SingleStreamTransport {
+        async fn probe(
+            &self,
+            _url: &str,
+            _context: &SessionContext,
+        ) -> Result<ProbeResult, NetworkError> {
+            Ok(ProbeResult {
+                total_bytes: None,
+                supports_ranges: false,
+                etag: None,
+                mime_type: Some("application/octet-stream".into()),
+                suggested_filename: Some("single.bin".into()),
+            })
+        }
+
+        async fn open_range_stream(
+            &self,
+            _url: &str,
+            _range: ByteRange,
+            _context: &SessionContext,
+        ) -> Result<Pin<Box<dyn ByteStream>>, NetworkError> {
+            Err(NetworkError::NoRangeSupport)
+        }
+
+        async fn open_stream(
+            &self,
+            _url: &str,
+            _context: &SessionContext,
+        ) -> Result<Pin<Box<dyn ByteStream>>, NetworkError> {
+            if !self.fail_mid_stream {
+                return Ok(Box::pin(std::io::Cursor::new(self.payload.clone())));
+            }
+
+            struct FailingAfterChunkStream {
+                chunk: Vec<u8>,
+                sent: bool,
+            }
+            impl tokio::io::AsyncRead for FailingAfterChunkStream {
+                fn poll_read(
+                    mut self: Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                    buf: &mut tokio::io::ReadBuf<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    if !self.sent {
+                        self.sent = true;
+                        let n = self.chunk.len().min(buf.remaining());
+                        buf.put_slice(&self.chunk[..n]);
+                        std::task::Poll::Ready(Ok(()))
+                    } else {
+                        std::task::Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "simulated single stream reset",
+                        )))
+                    }
+                }
+            }
+            Ok(Box::pin(FailingAfterChunkStream {
+                chunk: self.payload[..1024].to_vec(),
+                sent: false,
+            }))
+        }
+    }
+
+    let payload: Vec<u8> = (0..128 * 1024).map(|i| ((i * 19) & 0xFF) as u8).collect();
+    let ok_coord = DownloadCoordinator::new(
+        Arc::new(SingleStreamTransport {
+            payload: payload.clone(),
+            fail_mid_stream: false,
+        }),
+        Arc::new(PositionalStorage::new()),
+        SlabPool::new(),
+    );
+    let ok_guard = TempFileGuard::new("single_ok");
+    let renamed_guard = TempFileGuard::new("single_ok_renamed");
+    let summary = ok_coord
+        .download(DownloadConfig::new(
+            "https://fetchtrek.local/single.bin",
+            &ok_guard.path,
+        ))
+        .await
+        .expect("single stream ok");
+    assert_eq!(summary.total_bytes, payload.len() as u64);
+    std::fs::rename(&ok_guard.path, &renamed_guard.path)
+        .expect("rename right after single-stream finalize must succeed on Windows");
+    assert_eq!(std::fs::read(&renamed_guard.path).unwrap(), payload);
+
+    let fail_coord = DownloadCoordinator::new(
+        Arc::new(SingleStreamTransport {
+            payload,
+            fail_mid_stream: true,
+        }),
+        Arc::new(PositionalStorage::new()),
+        SlabPool::new(),
+    );
+    let fail_guard = TempFileGuard::new("single_fail");
+    let err = fail_coord
+        .download(DownloadConfig::new(
+            "https://fetchtrek.local/single_fail.bin",
+            &fail_guard.path,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        fetchtrek_types::FetchTrekError::Network(NetworkError::SocketTimeout)
+    ));
+    assert!(
+        !fail_guard.path.exists(),
+        "Single-stream failure must release open handle so file removal succeeds immediately"
+    );
+}
