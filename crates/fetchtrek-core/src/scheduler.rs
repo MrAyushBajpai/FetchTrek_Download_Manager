@@ -109,6 +109,13 @@ impl SegmentScheduler {
         }
     }
 
+    pub fn from_cursors(total_range: ByteRange, cursors: Vec<Arc<AtomicSegmentCursor>>) -> Self {
+        Self {
+            total_range,
+            cursors: RwLock::new(cursors),
+        }
+    }
+
     /// Splits `total_range` into `num_segments` initial non-overlapping segments.
     pub fn split_initial(&self, num_segments: usize) -> Vec<ByteRange> {
         if num_segments == 0 || self.total_range.is_empty() {

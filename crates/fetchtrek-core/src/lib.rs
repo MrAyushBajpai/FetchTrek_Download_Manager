@@ -5,7 +5,8 @@ pub mod throttle;
 pub mod transport;
 
 pub use coordinator::{
-    DownloadConfig, DownloadCoordinator, DownloadSession, DownloadSummary, IngestionEngine,
+    execute_segmented_transfer, execute_single_stream_transfer, DownloadConfig,
+    DownloadCoordinator, DownloadSession, DownloadSummary, IngestionEngine, TransferCounters,
 };
 pub use media::{
     ChunkState, MediaChunk, MediaChunkScheduler, MediaDownloadConfig, MediaDownloadSummary,

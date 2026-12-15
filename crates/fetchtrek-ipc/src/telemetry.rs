@@ -7,6 +7,13 @@ use crate::protocol::OP_TELEMETRY_EVENT;
 
 pub const TELEMETRY_INTERVAL_MS: u64 = 100; // 10 Hz rate limit (every 100ms)
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SegmentProgress {
+    pub start_ratio: f32,
+    pub width_ratio: f32,
+    pub is_verified: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskProgress {
     pub task_id: i64,
@@ -15,6 +22,8 @@ pub struct TaskProgress {
     pub speed_bps: u64,
     pub active_connections: u16,
     pub status: TaskState,
+    #[serde(default)]
+    pub segments: Vec<SegmentProgress>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

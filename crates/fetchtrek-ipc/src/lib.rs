@@ -17,10 +17,10 @@ pub use protocol::{
     OP_ADD_TASK_RESP, OP_CANCEL_TASK_REQ, OP_CANCEL_TASK_RESP, OP_ERROR_RESP, OP_LIST_TASKS_REQ,
     OP_LIST_TASKS_RESP, OP_PAUSE_TASK_REQ, OP_PAUSE_TASK_RESP, OP_PING, OP_PONG, OP_QUERY_TASK_REQ,
     OP_QUERY_TASK_RESP, OP_RESUME_TASK_REQ, OP_RESUME_TASK_RESP, OP_SET_SPEED_LIMIT_REQ,
-    OP_SET_SPEED_LIMIT_RESP, OP_TELEMETRY_EVENT,
+    OP_SET_SPEED_LIMIT_RESP, OP_TELEMETRY_EVENT, OP_UPDATE_CONFIG_REQ, OP_UPDATE_CONFIG_RESP,
 };
 pub use telemetry::{
-    decode_telemetry, encode_telemetry, TaskProgress, TelemetryBroadcaster, TelemetrySnapshot,
-    TELEMETRY_INTERVAL_MS,
+    decode_telemetry, encode_telemetry, SegmentProgress, TaskProgress, TelemetryBroadcaster,
+    TelemetrySnapshot, TELEMETRY_INTERVAL_MS,
 };
 pub use transport::{default_endpoint, endpoint_with_name, IpcClient, IpcServer, IpcStream};

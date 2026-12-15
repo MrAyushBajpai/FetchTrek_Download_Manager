@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     mime_type TEXT,
     expected_checksum TEXT,
     vault_cred_id TEXT,
+    supports_ranges INTEGER NOT NULL DEFAULT 1,
+    last_error TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     completed_at INTEGER
@@ -125,6 +127,24 @@ impl Database {
         // Apply embedded DDL schema migrations idempotently
         conn.execute_batch(SCHEMA_DDL)
             .map_err(|e| PersistenceError::Migration(e.to_string()))?;
+
+        // Migrate pre-existing tasks tables missing newly added metadata columns
+        let existing_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(tasks);")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if !existing_cols.iter().any(|c| c == "supports_ranges") {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN supports_ranges INTEGER NOT NULL DEFAULT 1;",
+                [],
+            )
+            .map_err(|e| PersistenceError::Migration(e.to_string()))?;
+        }
+        if !existing_cols.iter().any(|c| c == "last_error") {
+            conn.execute("ALTER TABLE tasks ADD COLUMN last_error TEXT;", [])
+                .map_err(|e| PersistenceError::Migration(e.to_string()))?;
+        }
 
         Ok(())
     }

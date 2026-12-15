@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::IpcError;
 use crate::framing::{IpcFrame, MessageType};
+use crate::telemetry::SegmentProgress;
 
 pub const OP_PING: u16 = 0x0001;
 pub const OP_PONG: u16 = 0x0002;
@@ -20,6 +21,8 @@ pub const OP_QUERY_TASK_REQ: u16 = 0x0060;
 pub const OP_QUERY_TASK_RESP: u16 = 0x0061;
 pub const OP_SET_SPEED_LIMIT_REQ: u16 = 0x0070;
 pub const OP_SET_SPEED_LIMIT_RESP: u16 = 0x0071;
+pub const OP_UPDATE_CONFIG_REQ: u16 = 0x0072;
+pub const OP_UPDATE_CONFIG_RESP: u16 = 0x0073;
 pub const OP_ERROR_RESP: u16 = 0x00FF;
 pub const OP_TELEMETRY_EVENT: u16 = 0x0100;
 
@@ -40,6 +43,10 @@ pub struct TaskSummary {
     pub progress_percent: f32,
     #[serde(default)]
     pub protocol: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub segments: Vec<SegmentProgress>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,6 +85,12 @@ pub enum IpcRequest {
     SetSpeedLimit {
         bytes_per_sec: u64,
     },
+    UpdateConfig {
+        max_active_tasks: usize,
+        cursor_rewind_kb: u32,
+        sparse_preallocation: bool,
+        global_speed_limit_bps: u64,
+    },
 }
 
 impl IpcRequest {
@@ -91,6 +104,7 @@ impl IpcRequest {
             Self::ListTasks { .. } => OP_LIST_TASKS_REQ,
             Self::QueryTask { .. } => OP_QUERY_TASK_REQ,
             Self::SetSpeedLimit { .. } => OP_SET_SPEED_LIMIT_REQ,
+            Self::UpdateConfig { .. } => OP_UPDATE_CONFIG_REQ,
         }
     }
 }
@@ -104,6 +118,7 @@ pub enum IpcResponse {
     TaskList { tasks: Vec<TaskSummary> },
     TaskDetail { task: TaskSummary },
     SpeedLimitUpdated { bytes_per_sec: u64 },
+    ConfigUpdated,
     Error { code: u32, message: String },
 }
 
@@ -117,6 +132,7 @@ impl IpcResponse {
             Self::TaskList { .. } => OP_LIST_TASKS_RESP,
             Self::TaskDetail { .. } => OP_QUERY_TASK_RESP,
             Self::SpeedLimitUpdated { .. } => OP_SET_SPEED_LIMIT_RESP,
+            Self::ConfigUpdated => OP_UPDATE_CONFIG_RESP,
             Self::Error { .. } => OP_ERROR_RESP,
         }
     }

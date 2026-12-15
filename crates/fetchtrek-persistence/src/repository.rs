@@ -24,6 +24,8 @@ pub struct TaskRecord {
     pub mime_type: Option<String>,
     pub expected_checksum: Option<String>,
     pub vault_cred_id: Option<String>,
+    pub supports_ranges: bool,
+    pub last_error: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub completed_at: Option<i64>,
@@ -45,6 +47,8 @@ pub struct NewTask {
     pub mime_type: Option<String>,
     pub expected_checksum: Option<String>,
     pub vault_cred_id: Option<String>,
+    pub supports_ranges: bool,
+    pub last_error: Option<String>,
     pub completed_at: Option<i64>,
 }
 
@@ -72,6 +76,8 @@ impl NewTask {
             mime_type: None,
             expected_checksum: None,
             vault_cred_id: None,
+            supports_ranges: true,
+            last_error: None,
             completed_at: None,
         }
     }
@@ -135,6 +141,8 @@ impl SegmentCheckpoint {
     }
 }
 
+pub(crate) const TASK_SELECT_COLS: &str = "id, uuid, url, destination_path, filename, protocol, total_bytes, downloaded_bytes, status, priority, etag, last_modified, mime_type, expected_checksum, vault_cred_id, supports_ranges, last_error, created_at, updated_at, completed_at";
+
 pub(crate) fn map_task_row(row: &Row<'_>) -> rusqlite::Result<TaskRecord> {
     let id: i64 = row.get(0)?;
     let uuid: String = row.get(1)?;
@@ -151,9 +159,11 @@ pub(crate) fn map_task_row(row: &Row<'_>) -> rusqlite::Result<TaskRecord> {
     let mime_type: Option<String> = row.get(12)?;
     let expected_checksum: Option<String> = row.get(13)?;
     let vault_cred_id: Option<String> = row.get(14)?;
-    let created_at: i64 = row.get(15)?;
-    let updated_at: i64 = row.get(16)?;
-    let completed_at: Option<i64> = row.get(17)?;
+    let supports_ranges_raw: i32 = row.get(15)?;
+    let last_error: Option<String> = row.get(16)?;
+    let created_at: i64 = row.get(17)?;
+    let updated_at: i64 = row.get(18)?;
+    let completed_at: Option<i64> = row.get(19)?;
 
     let status = TaskState::try_from(status_raw as u8).map_err(|_| {
         rusqlite::Error::FromSqlConversionFailure(
@@ -182,6 +192,8 @@ pub(crate) fn map_task_row(row: &Row<'_>) -> rusqlite::Result<TaskRecord> {
         mime_type,
         expected_checksum,
         vault_cred_id,
+        supports_ranges: supports_ranges_raw != 0,
+        last_error,
         created_at,
         updated_at,
         completed_at,
@@ -203,8 +215,8 @@ impl Database {
             "INSERT INTO tasks (
                 uuid, url, destination_path, filename, protocol, total_bytes, downloaded_bytes,
                 status, priority, etag, last_modified, mime_type, expected_checksum, vault_cred_id,
-                created_at, updated_at, completed_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                supports_ranges, last_error, created_at, updated_at, completed_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             rusqlite::params![
                 task.uuid,
                 task.url,
@@ -220,6 +232,8 @@ impl Database {
                 task.mime_type,
                 task.expected_checksum,
                 task.vault_cred_id,
+                if task.supports_ranges { 1i32 } else { 0i32 },
+                task.last_error,
                 now,
                 now,
                 task.completed_at,
@@ -230,12 +244,8 @@ impl Database {
     }
 
     pub fn get_task_by_id(&self, id: i64) -> Result<Option<TaskRecord>, PersistenceError> {
-        let mut stmt = self.connection().prepare(
-            "SELECT id, uuid, url, destination_path, filename, protocol, total_bytes, downloaded_bytes,
-                    status, priority, etag, last_modified, mime_type, expected_checksum, vault_cred_id,
-                    created_at, updated_at, completed_at
-             FROM tasks WHERE id = ?1",
-        )?;
+        let sql = format!("SELECT {TASK_SELECT_COLS} FROM tasks WHERE id = ?1");
+        let mut stmt = self.connection().prepare(&sql)?;
 
         let mut rows = stmt.query([id])?;
         if let Some(row) = rows.next()? {
@@ -246,12 +256,8 @@ impl Database {
     }
 
     pub fn get_task_by_uuid(&self, uuid: &str) -> Result<Option<TaskRecord>, PersistenceError> {
-        let mut stmt = self.connection().prepare(
-            "SELECT id, uuid, url, destination_path, filename, protocol, total_bytes, downloaded_bytes,
-                    status, priority, etag, last_modified, mime_type, expected_checksum, vault_cred_id,
-                    created_at, updated_at, completed_at
-             FROM tasks WHERE uuid = ?1",
-        )?;
+        let sql = format!("SELECT {TASK_SELECT_COLS} FROM tasks WHERE uuid = ?1");
+        let mut stmt = self.connection().prepare(&sql)?;
 
         let mut rows = stmt.query([uuid])?;
         if let Some(row) = rows.next()? {
@@ -268,27 +274,20 @@ impl Database {
         let mut records = Vec::new();
 
         if let Some(status) = filter_status {
-            let mut stmt = self.connection().prepare(
-                "SELECT id, uuid, url, destination_path, filename, protocol, total_bytes, downloaded_bytes,
-                        status, priority, etag, last_modified, mime_type, expected_checksum, vault_cred_id,
-                        created_at, updated_at, completed_at
-                 FROM tasks
-                 WHERE status = ?1
-                 ORDER BY priority DESC, created_at ASC",
-            )?;
+            let sql = format!(
+                "SELECT {TASK_SELECT_COLS} FROM tasks WHERE status = ?1 ORDER BY priority DESC, created_at ASC"
+            );
+            let mut stmt = self.connection().prepare(&sql)?;
 
             let rows = stmt.query_map([status.as_u8() as i32], map_task_row)?;
             for r in rows {
                 records.push(r?);
             }
         } else {
-            let mut stmt = self.connection().prepare(
-                "SELECT id, uuid, url, destination_path, filename, protocol, total_bytes, downloaded_bytes,
-                        status, priority, etag, last_modified, mime_type, expected_checksum, vault_cred_id,
-                        created_at, updated_at, completed_at
-                 FROM tasks
-                 ORDER BY priority DESC, created_at ASC",
-            )?;
+            let sql = format!(
+                "SELECT {TASK_SELECT_COLS} FROM tasks ORDER BY priority DESC, created_at ASC"
+            );
+            let mut stmt = self.connection().prepare(&sql)?;
 
             let rows = stmt.query_map([], map_task_row)?;
             for r in rows {
@@ -307,7 +306,12 @@ impl Database {
 
         if status == TaskState::Completed {
             self.connection().execute(
-                "UPDATE tasks SET status = ?1, updated_at = ?2, completed_at = ?2 WHERE id = ?3",
+                "UPDATE tasks SET status = ?1, last_error = NULL, updated_at = ?2, completed_at = ?2 WHERE id = ?3",
+                rusqlite::params![status.as_u8() as i32, now, id],
+            )?;
+        } else if matches!(status, TaskState::Active | TaskState::Queued) {
+            self.connection().execute(
+                "UPDATE tasks SET status = ?1, last_error = NULL, updated_at = ?2 WHERE id = ?3",
                 rusqlite::params![status.as_u8() as i32, now, id],
             )?;
         } else {
@@ -317,6 +321,40 @@ impl Database {
             )?;
         }
 
+        Ok(())
+    }
+
+    pub fn update_task_failure(
+        &self,
+        id: i64,
+        status: TaskState,
+        error_message: &str,
+    ) -> Result<(), PersistenceError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.connection().execute(
+            "UPDATE tasks SET status = ?1, last_error = ?2, updated_at = ?3 WHERE id = ?4",
+            rusqlite::params![status.as_u8() as i32, error_message, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_task_total_bytes(
+        &self,
+        id: i64,
+        total_bytes: u64,
+        downloaded_bytes: u64,
+    ) -> Result<(), PersistenceError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.connection().execute(
+            "UPDATE tasks SET total_bytes = ?1, downloaded_bytes = ?2, updated_at = ?3 WHERE id = ?4",
+            rusqlite::params![total_bytes as i64, downloaded_bytes as i64, now, id],
+        )?;
         Ok(())
     }
 

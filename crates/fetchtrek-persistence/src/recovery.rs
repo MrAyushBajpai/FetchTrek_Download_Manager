@@ -15,6 +15,15 @@ pub fn rewind_cursor_to_cluster(current_cursor: u64, range_start: u64) -> u64 {
     std::cmp::max(range_start, aligned)
 }
 
+/// Rewinds `current_cursor` by `rewind_bytes`, aligning to 64 KiB when `rewind_bytes == CLUSTER_SIZE`.
+#[inline]
+pub fn rewind_cursor_with_bytes(current_cursor: u64, range_start: u64, rewind_bytes: u64) -> u64 {
+    if rewind_bytes == CLUSTER_SIZE {
+        return rewind_cursor_to_cluster(current_cursor, range_start);
+    }
+    std::cmp::max(range_start, current_cursor.saturating_sub(rewind_bytes))
+}
+
 /// Detects the on-disk file size for a task by inspecting its staging file or final destination.
 pub fn find_task_file_size(task: &TaskRecord) -> Option<u64> {
     let dest_path = std::path::Path::new(&task.destination_path);
@@ -63,14 +72,11 @@ impl Database {
         self.quick_check()?;
 
         // Step 2: Query all active / interrupted tasks at process boot
-        let mut select_stmt = self.connection().prepare(
-            "SELECT id, uuid, url, destination_path, filename, protocol, total_bytes, downloaded_bytes,
-                    status, priority, etag, last_modified, mime_type, expected_checksum, vault_cred_id,
-                    created_at, updated_at, completed_at
-             FROM tasks
-             WHERE status IN (1, 2, 3, 5, 6)
-             ORDER BY priority DESC, created_at ASC",
-        )?;
+        let sql = format!(
+            "SELECT {} FROM tasks WHERE status IN (1, 2, 3, 5, 6) ORDER BY priority DESC, created_at ASC",
+            crate::repository::TASK_SELECT_COLS
+        );
+        let mut select_stmt = self.connection().prepare(&sql)?;
 
         let tasks: Vec<TaskRecord> = select_stmt
             .query_map([], crate::repository::map_task_row)?

@@ -7,8 +7,9 @@ use fetchtrek_types::{
     ByteRange, FetchTrekError, NetworkError, StorageError, TaskEvent, TaskState,
 };
 use tokio::io::AsyncReadExt;
+use tokio::sync::watch;
 
-use crate::scheduler::SegmentScheduler;
+use crate::scheduler::{AtomicSegmentCursor, SegmentScheduler};
 use crate::throttle::BandwidthLimiter;
 use crate::transport::{NetworkTransport, SessionContext};
 
@@ -112,6 +113,293 @@ impl DownloadSession {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct TransferCounters {
+    pub bytes_received: Arc<AtomicU64>,
+    pub bytes_committed: Arc<AtomicU64>,
+    pub active_connections: Arc<AtomicUsize>,
+}
+
+/// Executes concurrent segmented transfers with dynamic work-stealing bisection,
+/// shared by both `DownloadCoordinator` and daemon `TaskController`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_segmented_transfer(
+    transport: Arc<dyn NetworkTransport>,
+    storage: Arc<dyn AsyncStorage>,
+    slab_pool: Arc<SlabPool>,
+    scheduler: Arc<SegmentScheduler>,
+    url: String,
+    dest: PathBuf,
+    context: SessionContext,
+    num_workers: usize,
+    min_split_size: u64,
+    rate_limiter: Option<Arc<BandwidthLimiter>>,
+    counters: TransferCounters,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<(), FetchTrekError> {
+    let initial_cursors = scheduler.cursors();
+    let worker_count = num_workers.max(1).min(initial_cursors.len().max(1));
+    let mut worker_handles = Vec::with_capacity(worker_count);
+
+    for worker_idx in 0..worker_count {
+        let transport = Arc::clone(&transport);
+        let storage = Arc::clone(&storage);
+        let slab_pool = Arc::clone(&slab_pool);
+        let scheduler = Arc::clone(&scheduler);
+        let bytes_received = Arc::clone(&counters.bytes_received);
+        let bytes_committed = Arc::clone(&counters.bytes_committed);
+        let active_connections = Arc::clone(&counters.active_connections);
+        let rate_limiter = rate_limiter.clone();
+        let mut cancel_rx_worker = cancel_rx.clone();
+
+        let url = url.clone();
+        let dest = dest.clone();
+        let context = context.clone();
+        let initial_cursor = initial_cursors.get(worker_idx).cloned();
+
+        let handle = tokio::spawn(async move {
+            struct ConnectionGuard(Arc<AtomicUsize>);
+            impl Drop for ConnectionGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            active_connections.fetch_add(1, Ordering::SeqCst);
+            let _guard = ConnectionGuard(active_connections);
+
+            let mut current_cursor = initial_cursor;
+
+            loop {
+                if *cancel_rx_worker.borrow() {
+                    break;
+                }
+
+                let cursor: Arc<AtomicSegmentCursor> = match current_cursor.take() {
+                    Some(c) => c,
+                    None => match scheduler.steal_work_cursor(min_split_size) {
+                        Some((_, stolen_cursor)) => stolen_cursor,
+                        None => break,
+                    },
+                };
+
+                let start_offset = cursor.current_cursor.load(Ordering::Acquire);
+                let limit_offset = cursor.limit_byte.load(Ordering::Acquire);
+                if start_offset > limit_offset {
+                    continue;
+                }
+
+                let stream_range = ByteRange::new(start_offset, limit_offset);
+                let mut stream = transport
+                    .open_range_stream(&url, stream_range, &context)
+                    .await
+                    .map_err(FetchTrekError::Network)?;
+                let mut bytes_read_from_stream: u64 = 0;
+                let expected_stream_len = stream_range.len();
+
+                loop {
+                    if *cancel_rx_worker.borrow() {
+                        return Ok(());
+                    }
+
+                    let cur_pos = cursor.current_cursor.load(Ordering::Acquire);
+                    let cur_limit = cursor.limit_byte.load(Ordering::Acquire);
+                    if cur_pos > cur_limit {
+                        break;
+                    }
+
+                    let remaining = cur_limit - cur_pos + 1;
+                    let max_read = (remaining as usize).min(SLAB_SIZE);
+
+                    tokio::select! {
+                        _ = cancel_rx_worker.changed() => {
+                            if *cancel_rx_worker.borrow() {
+                                return Ok(());
+                            }
+                        }
+                        _ = slab_pool.wait_for_backpressure_relief() => {}
+                    }
+
+                    let mut slab = tokio::select! {
+                        _ = cancel_rx_worker.changed() => {
+                            if *cancel_rx_worker.borrow() {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        s = slab_pool.acquire_async() => s,
+                    };
+
+                    let buf = slab.as_mut_slice();
+                    let n = tokio::select! {
+                        _ = cancel_rx_worker.changed() => {
+                            if *cancel_rx_worker.borrow() {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        res = stream.read(&mut buf[..max_read]) => {
+                            match res {
+                                Ok(0) => {
+                                    if bytes_read_from_stream < expected_stream_len
+                                        && cur_pos <= cur_limit
+                                    {
+                                        return Err(FetchTrekError::Network(
+                                            NetworkError::ConnectionReset,
+                                        ));
+                                    }
+                                    break;
+                                }
+                                Ok(n) => {
+                                    bytes_read_from_stream += n as u64;
+                                    if bytes_read_from_stream > expected_stream_len {
+                                        return Err(FetchTrekError::Network(
+                                            NetworkError::ProtocolError,
+                                        ));
+                                    }
+                                    bytes_received.fetch_add(n as u64, Ordering::Relaxed);
+                                    n
+                                }
+                                Err(_) => {
+                                    return Err(FetchTrekError::Network(NetworkError::SocketTimeout));
+                                }
+                            }
+                        }
+                    };
+
+                    if let Some(ref limiter) = rate_limiter {
+                        if !limiter.is_unlimited() {
+                            limiter.acquire(n).await;
+                        }
+                    }
+
+                    slab.valid_bytes = n;
+                    storage
+                        .write_positional(&dest, cur_pos, slab)
+                        .await
+                        .map_err(FetchTrekError::Storage)?;
+
+                    cursor.advance_cursor(n as u64);
+                    bytes_committed.fetch_add(n as u64, Ordering::Relaxed);
+                }
+            }
+
+            Ok::<(), FetchTrekError>(())
+        });
+
+        worker_handles.push(handle);
+    }
+
+    for handle in worker_handles {
+        match handle.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if !*cancel_rx.borrow() {
+                    return Err(e);
+                }
+            }
+            Err(_) => {
+                if !*cancel_rx.borrow() {
+                    return Err(FetchTrekError::Storage(StorageError::IoFailure));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Streams a transfer sequentially via `open_stream` when server length is unknown
+/// or HTTP byte ranges are unsupported. Returns total bytes written to `dest`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_single_stream_transfer(
+    transport: Arc<dyn NetworkTransport>,
+    storage: Arc<dyn AsyncStorage>,
+    slab_pool: Arc<SlabPool>,
+    url: &str,
+    dest: PathBuf,
+    context: &SessionContext,
+    rate_limiter: Option<Arc<BandwidthLimiter>>,
+    counters: TransferCounters,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<u64, FetchTrekError> {
+    struct ConnectionGuard(Arc<AtomicUsize>);
+    impl Drop for ConnectionGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    counters.active_connections.fetch_add(1, Ordering::SeqCst);
+    let _guard = ConnectionGuard(Arc::clone(&counters.active_connections));
+
+    let mut stream = transport
+        .open_stream(url, context)
+        .await
+        .map_err(FetchTrekError::Network)?;
+
+    let mut offset = 0u64;
+    loop {
+        if *cancel_rx.borrow() {
+            break;
+        }
+
+        tokio::select! {
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    break;
+                }
+            }
+            _ = slab_pool.wait_for_backpressure_relief() => {}
+        }
+
+        let mut slab = tokio::select! {
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            s = slab_pool.acquire_async() => s,
+        };
+
+        let buf = slab.as_mut_slice();
+        let n = tokio::select! {
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = stream.read(buf) => match res {
+                Ok(0) => break,
+                Ok(n) => {
+                    counters.bytes_received.fetch_add(n as u64, Ordering::Relaxed);
+                    n
+                }
+                Err(_) => return Err(FetchTrekError::Network(NetworkError::SocketTimeout)),
+            }
+        };
+
+        if let Some(ref limiter) = rate_limiter {
+            if !limiter.is_unlimited() {
+                limiter.acquire(n).await;
+            }
+        }
+
+        slab.valid_bytes = n;
+        storage
+            .write_positional(&dest, offset, slab)
+            .await
+            .map_err(FetchTrekError::Storage)?;
+
+        offset += n as u64;
+        counters
+            .bytes_committed
+            .fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    Ok(offset)
+}
+
 pub struct DownloadCoordinator {
     transport: Arc<dyn NetworkTransport>,
     storage: Arc<dyn AsyncStorage>,
@@ -189,18 +477,66 @@ impl DownloadCoordinator {
             }
         };
 
-        let total_bytes = match probe_res.total_bytes {
-            Some(b) => b,
-            None => {
-                session.set_state(TaskState::FatalError);
-                return Err(FetchTrekError::Network(NetworkError::NoRangeSupport));
+        // Single-stream fallback when Content-Length is absent or ranges are unsupported
+        if probe_res.total_bytes.is_none() || !probe_res.supports_ranges {
+            session.apply_event(TaskEvent::ProbeSucceeded)?;
+            if let Some(parent) = config.destination.parent() {
+                let _ = std::fs::create_dir_all(parent);
             }
-        };
+            if let Err(e) = self.storage.allocate_sparse(&config.destination, 0).await {
+                session.set_state(TaskState::FatalError);
+                return Err(FetchTrekError::Storage(e));
+            }
+            session.apply_event(TaskEvent::SparseCreated)?;
 
-        if !probe_res.supports_ranges && config.connections > 1 {
-            session.set_state(TaskState::FatalError);
-            return Err(FetchTrekError::Network(NetworkError::NoRangeSupport));
+            let (_tx, cancel_rx) = watch::channel(false);
+            let counters = TransferCounters {
+                bytes_received: Arc::new(AtomicU64::new(0)),
+                bytes_committed: Arc::clone(&session.bytes_ingested),
+                active_connections: Arc::clone(&session.active_connections),
+            };
+            let actual_bytes = match execute_single_stream_transfer(
+                Arc::clone(&self.transport),
+                Arc::clone(&self.storage),
+                Arc::clone(&self.slab_pool),
+                &config.url,
+                config.destination.clone(),
+                &config.context,
+                config.rate_limiter.clone(),
+                counters,
+                cancel_rx,
+            )
+            .await
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    session.set_state(TaskState::FatalError);
+                    let _ = std::fs::remove_file(&config.destination);
+                    return Err(e);
+                }
+            };
+
+            let finalize_start = std::time::Instant::now();
+            session.apply_event(TaskEvent::LastByteFlushed)?;
+            if let Err(e) = self
+                .storage
+                .finalize_file(&config.destination, actual_bytes)
+                .await
+            {
+                session.set_state(TaskState::FatalError);
+                let _ = std::fs::remove_file(&config.destination);
+                return Err(FetchTrekError::Storage(e));
+            }
+            session.apply_event(TaskEvent::DirectFinalize)?;
+            return Ok(DownloadSummary {
+                destination: config.destination,
+                total_bytes: actual_bytes,
+                final_state: session.state(),
+                finalization_duration: finalize_start.elapsed(),
+            });
         }
+
+        let total_bytes = probe_res.total_bytes.unwrap_or(0);
 
         session.apply_event(TaskEvent::ProbeSucceeded)?;
 
@@ -245,149 +581,37 @@ impl DownloadCoordinator {
 
         session.apply_event(TaskEvent::SparseCreated)?;
 
-        // Partition segments
+        // Partition segments and delegate concurrent workers to shared engine
         let total_range = ByteRange::new(0, total_bytes - 1);
         let scheduler = Arc::new(SegmentScheduler::new(total_range));
         let num_connections = config.connections.max(1);
         let _ = scheduler.split_initial(num_connections);
-        let initial_cursors = scheduler.cursors();
 
-        // Phase 3: Concurrent Streaming & Work-Stealing Workers
-        let mut worker_handles = Vec::with_capacity(num_connections);
-
-        for worker_idx in 0..num_connections {
-            let transport = Arc::clone(&self.transport);
-            let storage = Arc::clone(&self.storage);
-            let slab_pool = Arc::clone(&self.slab_pool);
-            let scheduler = Arc::clone(&scheduler);
-            let bytes_ingested = Arc::clone(&session.bytes_ingested);
-            let active_connections = Arc::clone(&session.active_connections);
-            let rate_limiter = config.rate_limiter.clone();
-
-            let url = config.url.clone();
-            let dest = config.destination.clone();
-            let context = config.context.clone();
-            let min_split_size = config.min_split_size;
-            let initial_cursor = initial_cursors.get(worker_idx).cloned();
-
-            let handle = tokio::spawn(async move {
-                struct ConnectionGuard(Arc<AtomicUsize>);
-                impl Drop for ConnectionGuard {
-                    fn drop(&mut self) {
-                        self.0.fetch_sub(1, Ordering::SeqCst);
-                    }
-                }
-                active_connections.fetch_add(1, Ordering::SeqCst);
-                let _guard = ConnectionGuard(active_connections);
-
-                let mut current_cursor = initial_cursor;
-
-                loop {
-                    let cursor = match current_cursor.take() {
-                        Some(c) => c,
-                        None => {
-                            if let Some((_stolen_range, stolen_cursor)) =
-                                scheduler.steal_work_cursor(min_split_size)
-                            {
-                                stolen_cursor
-                            } else {
-                                break;
-                            }
-                        }
-                    };
-
-                    let start_offset = cursor.current_cursor.load(Ordering::Acquire);
-                    let limit_offset = cursor.limit_byte.load(Ordering::Acquire);
-
-                    if start_offset > limit_offset {
-                        continue;
-                    }
-
-                    let stream_range = ByteRange::new(start_offset, limit_offset);
-                    let mut stream = transport
-                        .open_range_stream(&url, stream_range, &context)
-                        .await
-                        .map_err(FetchTrekError::Network)?;
-                    let mut bytes_read_from_stream: u64 = 0;
-                    let expected_stream_len = stream_range.len();
-
-                    loop {
-                        let cur_pos = cursor.current_cursor.load(Ordering::Acquire);
-                        let cur_limit = cursor.limit_byte.load(Ordering::Acquire);
-
-                        if cur_pos > cur_limit {
-                            break;
-                        }
-
-                        let remaining = cur_limit - cur_pos + 1;
-                        let max_read = (remaining as usize).min(SLAB_SIZE);
-
-                        slab_pool.wait_for_backpressure_relief().await;
-                        let mut slab = slab_pool.acquire_async().await;
-
-                        let buf = slab.as_mut_slice();
-                        let n = match stream.read(&mut buf[..max_read]).await {
-                            Ok(0) => {
-                                if bytes_read_from_stream < expected_stream_len
-                                    && cur_pos <= cur_limit
-                                {
-                                    return Err(FetchTrekError::Network(
-                                        NetworkError::ConnectionReset,
-                                    ));
-                                }
-                                break;
-                            }
-                            Ok(n) => {
-                                bytes_read_from_stream += n as u64;
-                                if bytes_read_from_stream > expected_stream_len {
-                                    return Err(FetchTrekError::Network(
-                                        NetworkError::ProtocolError,
-                                    ));
-                                }
-                                n
-                            }
-                            Err(_) => {
-                                return Err(FetchTrekError::Network(NetworkError::SocketTimeout));
-                            }
-                        };
-
-                        if let Some(ref limiter) = rate_limiter {
-                            limiter.acquire(n).await;
-                        }
-
-                        slab.valid_bytes = n;
-
-                        storage
-                            .write_positional(&dest, cur_pos, slab)
-                            .await
-                            .map_err(FetchTrekError::Storage)?;
-
-                        cursor.advance_cursor(n as u64);
-                        bytes_ingested.fetch_add(n as u64, Ordering::Relaxed);
-                    }
-                }
-
-                Ok::<(), FetchTrekError>(())
-            });
-
-            worker_handles.push(handle);
-        }
-
-        // Await all workers
-        for handle in worker_handles {
-            match handle.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    session.set_state(TaskState::FatalError);
-                    let _ = std::fs::remove_file(&config.destination);
-                    return Err(e);
-                }
-                Err(_) => {
-                    session.set_state(TaskState::FatalError);
-                    let _ = std::fs::remove_file(&config.destination);
-                    return Err(FetchTrekError::Storage(StorageError::IoFailure));
-                }
-            }
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let counters = TransferCounters {
+            bytes_received: Arc::new(AtomicU64::new(0)),
+            bytes_committed: Arc::clone(&session.bytes_ingested),
+            active_connections: Arc::clone(&session.active_connections),
+        };
+        if let Err(e) = execute_segmented_transfer(
+            Arc::clone(&self.transport),
+            Arc::clone(&self.storage),
+            Arc::clone(&self.slab_pool),
+            scheduler,
+            config.url.clone(),
+            config.destination.clone(),
+            config.context.clone(),
+            num_connections,
+            config.min_split_size,
+            config.rate_limiter.clone(),
+            counters,
+            cancel_rx,
+        )
+        .await
+        {
+            session.set_state(TaskState::FatalError);
+            let _ = std::fs::remove_file(&config.destination);
+            return Err(e);
         }
 
         // Phase 4: Instant Finalization

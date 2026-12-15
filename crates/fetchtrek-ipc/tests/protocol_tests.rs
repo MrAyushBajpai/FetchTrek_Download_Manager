@@ -74,6 +74,8 @@ fn test_rpc_codec_round_trip() {
                 speed_bps: 100_000,
                 progress_percent: 50.0,
                 protocol: "http".to_string(),
+                last_error: None,
+                segments: Vec::new(),
             }],
         },
         IpcResponse::TaskDetail {
@@ -89,11 +91,14 @@ fn test_rpc_codec_round_trip() {
                 speed_bps: 0,
                 progress_percent: 100.0,
                 protocol: "http".to_string(),
+                last_error: None,
+                segments: Vec::new(),
             },
         },
         IpcResponse::SpeedLimitUpdated {
             bytes_per_sec: 5 * 1024 * 1024,
         },
+        IpcResponse::ConfigUpdated,
         IpcResponse::Error {
             code: 404,
             message: "Task not found".to_string(),
@@ -125,6 +130,7 @@ fn test_telemetry_event_codec() {
             speed_bps: 25_000_000,
             active_connections: 4,
             status: TaskState::Transferring,
+            segments: Vec::new(),
         });
     }
 
