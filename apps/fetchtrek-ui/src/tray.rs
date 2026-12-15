@@ -16,20 +16,27 @@ mod windows_impl {
     use std::ptr;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::thread;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
+        WPARAM,
+    };
+    use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
         NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassW,
-        SetForegroundWindow, TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_GRAYED,
-        MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU,
-        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW,
+        PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
+        IDI_APPLICATION, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+        WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
 
     const WM_TRAYICON: u32 = WM_APP + 42;
+    const WM_SHOW_WINDOW: u32 = WM_APP + 43;
+    const WM_QUIT_TRAY: u32 = WM_APP + 44;
     const MENU_HEADER: usize = 0;
     const MENU_SHOW: usize = 101;
     const MENU_PAUSE_ALL: usize = 102;
@@ -108,12 +115,65 @@ mod windows_impl {
                 }
                 return 0;
             }
-        } else if msg == WM_DESTROY {
+        } else if msg == WM_SHOW_WINDOW {
+            if let Some(cb) = TRAY_CALLBACK.get() {
+                cb(TrayAction::ShowWindow);
+            }
+            return 0;
+        } else if msg == WM_QUIT_TRAY || msg == WM_DESTROY {
             PostQuitMessage(0);
             return 0;
         }
 
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    pub struct SingleInstanceGuard(HANDLE);
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.0.is_null() {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+        unsafe {
+            let mutex_name = to_wide("Local\\FetchTrekUI_SingleInstance");
+            let handle = CreateMutexW(ptr::null(), 0, mutex_name.as_ptr());
+            if handle.is_null() {
+                // Fail open if mutex creation fails so user isn't locked out
+                return Some(SingleInstanceGuard(ptr::null_mut()));
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let class_name = to_wide("FetchTrekTrayWindowClass");
+                let win_title = to_wide("FetchTrek Tray Window");
+                let existing = FindWindowW(class_name.as_ptr(), win_title.as_ptr());
+                if !existing.is_null() {
+                    PostMessageW(existing, WM_SHOW_WINDOW, 0, 0);
+                }
+                CloseHandle(handle);
+                return None;
+            }
+            Some(SingleInstanceGuard(handle))
+        }
+    }
+
+    pub fn stop_tray_thread() {
+        let raw_hwnd = TRAY_HWND.load(Ordering::Acquire);
+        if raw_hwnd == 0 {
+            return;
+        }
+        unsafe {
+            PostMessageW(raw_hwnd as HWND, WM_QUIT_TRAY, 0, 0);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        while TRAY_HWND.load(Ordering::Acquire) != 0 && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     pub fn start_tray_thread() {
@@ -169,9 +229,9 @@ mod windows_impl {
                     DispatchMessageW(&msg);
                 }
 
-                TRAY_HWND.store(0, Ordering::Release);
                 Shell_NotifyIconW(NIM_DELETE, &nid);
                 DestroyWindow(hwnd);
+                TRAY_HWND.store(0, Ordering::Release);
             })
             .expect("Failed to start tray thread");
     }
@@ -204,6 +264,32 @@ where
     #[cfg(target_os = "windows")]
     {
         windows_impl::start_tray_thread();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub struct SingleInstanceGuard;
+
+#[cfg(target_os = "windows")]
+pub use windows_impl::SingleInstanceGuard;
+
+/// Acquires a single-instance UI lock, focusing an already-running UI window if present.
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::acquire_single_instance()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Some(SingleInstanceGuard)
+    }
+}
+
+/// Tears down the system tray icon and window cleanly before process exit.
+pub fn shutdown_tray() {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::stop_tray_thread();
     }
 }
 

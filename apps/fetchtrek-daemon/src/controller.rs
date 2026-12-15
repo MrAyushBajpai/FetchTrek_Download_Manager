@@ -439,7 +439,7 @@ pub struct TaskController {
     pub max_concurrent_tasks: AtomicUsize,
     pub cursor_rewind_bytes: AtomicU64,
     pub sparse_preallocation: AtomicBool,
-    pub default_download_dir: PathBuf,
+    pub default_download_dir: Arc<std::sync::RwLock<PathBuf>>,
     pub transition_locks: Arc<tokio::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
     pub simulate_rename_failure: Arc<AtomicBool>,
 }
@@ -467,7 +467,7 @@ impl TaskController {
             max_concurrent_tasks: AtomicUsize::new(max_concurrent_tasks.max(1)),
             cursor_rewind_bytes: AtomicU64::new(fetchtrek_persistence::CLUSTER_SIZE),
             sparse_preallocation: AtomicBool::new(true),
-            default_download_dir,
+            default_download_dir: Arc::new(std::sync::RwLock::new(default_download_dir)),
             transition_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             simulate_rename_failure: Arc::new(AtomicBool::new(false)),
         }
@@ -486,11 +486,25 @@ impl TaskController {
             .unwrap_or_else(|_| Arc::new(InMemoryVault::new()))
     }
 
+    pub fn get_default_download_dir(&self) -> PathBuf {
+        self.default_download_dir
+            .read()
+            .map(|p| p.clone())
+            .unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    pub fn set_default_download_dir(&self, dir: PathBuf) {
+        if let Ok(mut guard) = self.default_download_dir.write() {
+            *guard = dir;
+        }
+    }
+
     pub fn apply_runtime_config(
         &self,
         max_active_tasks: usize,
         cursor_rewind_kb: u32,
         sparse_preallocation: bool,
+        default_download_dir: Option<&str>,
     ) {
         self.max_concurrent_tasks
             .store(max_active_tasks.clamp(1, 16), Ordering::Release);
@@ -498,6 +512,12 @@ impl TaskController {
             .store((cursor_rewind_kb as u64) * 1024, Ordering::Release);
         self.sparse_preallocation
             .store(sparse_preallocation, Ordering::Release);
+        if let Some(dir) = default_download_dir {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                self.set_default_download_dir(PathBuf::from(trimmed));
+            }
+        }
     }
 
     pub(crate) async fn run_db<F, R>(&self, f: F) -> Result<R, DaemonError>
@@ -611,7 +631,7 @@ impl TaskController {
                     p
                 }
             }
-            None => self.default_download_dir.join(&resolved_filename),
+            None => self.get_default_download_dir().join(&resolved_filename),
         };
         validate_destination_path(&resolved_dest)?;
 

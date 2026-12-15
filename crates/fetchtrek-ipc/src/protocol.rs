@@ -23,6 +23,8 @@ pub const OP_SET_SPEED_LIMIT_REQ: u16 = 0x0070;
 pub const OP_SET_SPEED_LIMIT_RESP: u16 = 0x0071;
 pub const OP_UPDATE_CONFIG_REQ: u16 = 0x0072;
 pub const OP_UPDATE_CONFIG_RESP: u16 = 0x0073;
+pub const OP_SHUTDOWN_REQ: u16 = 0x0080;
+pub const OP_SHUTDOWN_RESP: u16 = 0x0081;
 pub const OP_ERROR_RESP: u16 = 0x00FF;
 pub const OP_TELEMETRY_EVENT: u16 = 0x0100;
 
@@ -90,7 +92,10 @@ pub enum IpcRequest {
         cursor_rewind_kb: u32,
         sparse_preallocation: bool,
         global_speed_limit_bps: u64,
+        #[serde(default)]
+        default_download_dir: Option<String>,
     },
+    Shutdown,
 }
 
 impl IpcRequest {
@@ -105,6 +110,7 @@ impl IpcRequest {
             Self::QueryTask { .. } => OP_QUERY_TASK_REQ,
             Self::SetSpeedLimit { .. } => OP_SET_SPEED_LIMIT_REQ,
             Self::UpdateConfig { .. } => OP_UPDATE_CONFIG_REQ,
+            Self::Shutdown => OP_SHUTDOWN_REQ,
         }
     }
 }
@@ -119,6 +125,7 @@ pub enum IpcResponse {
     TaskDetail { task: TaskSummary },
     SpeedLimitUpdated { bytes_per_sec: u64 },
     ConfigUpdated,
+    ShuttingDown,
     Error { code: u32, message: String },
 }
 
@@ -133,6 +140,7 @@ impl IpcResponse {
             Self::TaskDetail { .. } => OP_QUERY_TASK_RESP,
             Self::SpeedLimitUpdated { .. } => OP_SET_SPEED_LIMIT_RESP,
             Self::ConfigUpdated => OP_UPDATE_CONFIG_RESP,
+            Self::ShuttingDown => OP_SHUTDOWN_RESP,
             Self::Error { .. } => OP_ERROR_RESP,
         }
     }

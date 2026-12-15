@@ -1,7 +1,8 @@
 use fetchtrek_ipc::{
     decode_request, decode_response, decode_telemetry, encode_request, encode_response,
-    encode_telemetry, HeartbeatTracker, IpcRequest, IpcResponse, MessageType, TaskProgress,
-    TaskSummary, TelemetryBroadcaster, TelemetrySnapshot, OP_TELEMETRY_EVENT,
+    encode_telemetry, resolve_daemon_executable, HeartbeatTracker, IpcRequest, IpcResponse,
+    MessageType, TaskProgress, TaskSummary, TelemetryBroadcaster, TelemetrySnapshot,
+    OP_TELEMETRY_EVENT,
 };
 use fetchtrek_types::TaskState;
 
@@ -35,6 +36,14 @@ fn test_rpc_codec_round_trip() {
         IpcRequest::SetSpeedLimit {
             bytes_per_sec: 5 * 1024 * 1024,
         },
+        IpcRequest::UpdateConfig {
+            max_active_tasks: 6,
+            cursor_rewind_kb: 64,
+            sparse_preallocation: true,
+            global_speed_limit_bps: 0,
+            default_download_dir: Some("C:/Users/tester/Downloads".into()),
+        },
+        IpcRequest::Shutdown,
     ];
 
     for (i, req) in requests.iter().enumerate() {
@@ -98,6 +107,8 @@ fn test_rpc_codec_round_trip() {
         IpcResponse::SpeedLimitUpdated {
             bytes_per_sec: 5 * 1024 * 1024,
         },
+        IpcResponse::ConfigUpdated,
+        IpcResponse::ShuttingDown,
         IpcResponse::ConfigUpdated,
         IpcResponse::Error {
             code: 404,
@@ -236,4 +247,18 @@ fn test_add_task_session_context_backward_compatibility() {
     let (decoded_session, corr_session) = decode_request(&frame_session).expect("decode session");
     assert_eq!(corr_session, 43);
     assert_eq!(decoded_session, req_session);
+}
+
+#[test]
+fn test_resolve_daemon_executable_name() {
+    let resolved = resolve_daemon_executable();
+    let expected = if cfg!(windows) {
+        "fetchtrek-daemon.exe"
+    } else {
+        "fetchtrek-daemon"
+    };
+    assert_eq!(
+        resolved.file_name().and_then(|s| s.to_str()),
+        Some(expected)
+    );
 }

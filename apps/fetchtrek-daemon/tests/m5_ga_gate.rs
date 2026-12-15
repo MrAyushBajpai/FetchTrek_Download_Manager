@@ -546,6 +546,7 @@ async fn test_milestone_m5_general_availability_exit_gate() {
 
     let daemon_config = DaemonConfig {
         data_dir: temp.path.clone(),
+        default_download_dir: temp.path.clone(),
         ipc_endpoint: Some(ipc_endpoint.clone()),
         max_active_tasks: 8,
         global_bandwidth_limit_bps: None,

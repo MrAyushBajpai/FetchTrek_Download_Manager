@@ -484,11 +484,16 @@ async fn test_daemon_ipc_update_config_wires_runtime_settings() {
             cursor_rewind_kb: 128,
             sparse_preallocation: false,
             global_speed_limit_bps: 3 * 1024 * 1024,
+            default_download_dir: Some(temp_dir.path.join("custom_dl").to_string_lossy().into()),
         },
         21,
     )
     .await;
     assert_eq!(resp, IpcResponse::ConfigUpdated);
+    assert_eq!(
+        engine.controller.get_default_download_dir(),
+        temp_dir.path.join("custom_dl")
+    );
     assert_eq!(
         engine
             .controller
@@ -855,5 +860,40 @@ async fn test_auth_session_persistence_and_failure_reason() {
     );
 
     let _ = stop_tx.send(());
+    engine.shutdown().await.expect("daemon shutdown failed");
+}
+
+#[tokio::test]
+async fn test_ipc_shutdown_notifies_and_default_download_dir_resolves() {
+    let temp_dir = TempDirGuard::new("ipc_shutdown");
+    let unique_endpoint = endpoint_with_name(&format!(
+        "fetchtrek_test_shutdown_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    let default_cfg = DaemonConfig::default();
+    assert_ne!(
+        default_cfg.default_download_dir, default_cfg.data_dir,
+        "DaemonConfig::default() must resolve user Downloads/configured folder instead of data_dir"
+    );
+
+    let config = DaemonConfig::new(&temp_dir.path).with_endpoint(&unique_endpoint);
+    let engine = DaemonEngine::start(config)
+        .await
+        .expect("DaemonEngine::start failed");
+    let mut client = IpcClient::connect(&unique_endpoint)
+        .await
+        .expect("IpcClient::connect failed");
+
+    let wait_fut = tokio::time::timeout(Duration::from_secs(2), engine.wait_for_shutdown());
+    let resp = send_ipc_request(&mut client, &IpcRequest::Shutdown, 99).await;
+    assert_eq!(resp, IpcResponse::ShuttingDown);
+    wait_fut
+        .await
+        .expect("wait_for_shutdown must resolve promptly after IpcRequest::Shutdown");
+
     engine.shutdown().await.expect("daemon shutdown failed");
 }

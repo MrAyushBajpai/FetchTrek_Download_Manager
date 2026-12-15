@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -156,8 +157,27 @@ pub struct IpcClient;
 
 #[cfg(windows)]
 impl IpcClient {
+    /// Attempts a single immediate connection without waiting for pipe creation.
+    pub async fn try_connect_once(endpoint: &str) -> Result<IpcStream, IpcError> {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint) {
+            Ok(client) => Ok(IpcStream::NamedPipeClient(client)),
+            Err(e) if e.raw_os_error() == Some(231) => {
+                // Pipe exists and is momentarily busy; briefly retry up to 200ms
+                Self::connect_with_timeout(endpoint, std::time::Duration::from_millis(200)).await
+            }
+            Err(e) => Err(IpcError::Io(e)),
+        }
+    }
+
     pub async fn connect(endpoint: &str) -> Result<IpcStream, IpcError> {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2000);
+        Self::connect_with_timeout(endpoint, std::time::Duration::from_millis(2000)).await
+    }
+
+    async fn connect_with_timeout(
+        endpoint: &str,
+        timeout: std::time::Duration,
+    ) -> Result<IpcStream, IpcError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
             match tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint) {
                 Ok(client) => return Ok(IpcStream::NamedPipeClient(client)),
@@ -252,6 +272,14 @@ pub struct IpcClient;
 
 #[cfg(unix)]
 impl IpcClient {
+    /// Attempts a single immediate connection without waiting for socket creation.
+    pub async fn try_connect_once(endpoint: &str) -> Result<IpcStream, IpcError> {
+        tokio::net::UnixStream::connect(endpoint)
+            .await
+            .map(IpcStream::Unix)
+            .map_err(IpcError::Io)
+    }
+
     pub async fn connect(endpoint: &str) -> Result<IpcStream, IpcError> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2000);
         loop {
@@ -270,4 +298,67 @@ impl IpcClient {
             }
         }
     }
+}
+
+/// Resolves the sibling `fetchtrek-daemon` executable adjacent to the running binary.
+pub fn resolve_daemon_executable() -> PathBuf {
+    let bin_name = if cfg!(windows) {
+        "fetchtrek-daemon.exe"
+    } else {
+        "fetchtrek-daemon"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name(bin_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+        // Integration test binaries run out of `target/<profile>/deps/`; check parent target dir.
+        if let Some(parent_bin) = exe
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join(bin_name))
+        {
+            if parent_bin.is_file() {
+                return parent_bin;
+            }
+        }
+    }
+    PathBuf::from(bin_name)
+}
+
+/// Spawns `fetchtrek-daemon` silently in the background with null stdio (and `CREATE_NO_WINDOW` on Windows).
+pub fn spawn_daemon_detached() -> std::io::Result<std::process::Child> {
+    let daemon_exe = resolve_daemon_executable();
+    let mut cmd = std::process::Command::new(&daemon_exe);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+}
+
+/// Connects to an already-running daemon or silently spawns it and waits briefly for IPC readiness.
+pub async fn connect_or_spawn_daemon(endpoint: &str) -> Result<IpcStream, IpcError> {
+    if let Ok(stream) = IpcClient::try_connect_once(endpoint).await {
+        return Ok(stream);
+    }
+
+    let mut child = spawn_daemon_detached().map_err(IpcError::Io)?;
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        if let Ok(stream) = IpcClient::try_connect_once(endpoint).await {
+            return Ok(stream);
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            // Another daemon instance may have won the single-instance pipe race; do one final probe.
+            break;
+        }
+    }
+
+    IpcClient::connect(endpoint).await
 }

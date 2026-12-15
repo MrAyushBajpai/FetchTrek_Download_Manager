@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
 use fetchtrek_ipc::{
-    decode_response, encode_request, IpcClient, IpcRequest, IpcResponse, IpcStream, MessageType,
+    connect_or_spawn_daemon, decode_response, encode_request, IpcClient, IpcRequest, IpcResponse,
+    IpcStream, MessageType,
 };
 
 use crate::error::HostError;
@@ -14,6 +15,7 @@ pub struct HostRelay {
     endpoint: String,
     stream: Option<IpcStream>,
     correlation_seq: u32,
+    auto_spawn_daemon: bool,
 }
 
 impl HostRelay {
@@ -22,16 +24,35 @@ impl HostRelay {
             endpoint,
             stream: None,
             correlation_seq: 1,
+            auto_spawn_daemon: false,
         }
     }
 
     pub fn default_endpoint() -> Self {
-        Self::new(fetchtrek_ipc::default_endpoint())
+        Self {
+            endpoint: fetchtrek_ipc::default_endpoint(),
+            stream: None,
+            correlation_seq: 1,
+            auto_spawn_daemon: true,
+        }
     }
 
-    async fn get_or_connect_stream(&mut self) -> Result<&mut IpcStream, HostError> {
+    pub fn with_auto_spawn(mut self, enabled: bool) -> Self {
+        self.auto_spawn_daemon = enabled;
+        self
+    }
+
+    async fn get_or_connect_stream(
+        &mut self,
+        allow_spawn: bool,
+    ) -> Result<&mut IpcStream, HostError> {
         if self.stream.is_none() {
-            match IpcClient::connect(&self.endpoint).await {
+            let connect_res = if allow_spawn && self.auto_spawn_daemon {
+                connect_or_spawn_daemon(&self.endpoint).await
+            } else {
+                IpcClient::connect(&self.endpoint).await
+            };
+            match connect_res {
                 Ok(stream) => {
                     self.stream = Some(stream);
                 }
@@ -48,7 +69,7 @@ impl HostRelay {
 
     pub async fn ping_daemon(&mut self) -> Result<Duration, HostError> {
         let start = Instant::now();
-        let resp = self.send_request(&IpcRequest::Ping).await?;
+        let resp = self.send_request(&IpcRequest::Ping, false).await?;
         match resp {
             IpcResponse::Pong => Ok(start.elapsed()),
             IpcResponse::Error { message, .. } => Err(HostError::DaemonOffline(message)),
@@ -58,14 +79,18 @@ impl HostRelay {
         }
     }
 
-    async fn send_request(&mut self, request: &IpcRequest) -> Result<IpcResponse, HostError> {
+    async fn send_request(
+        &mut self,
+        request: &IpcRequest,
+        allow_spawn: bool,
+    ) -> Result<IpcResponse, HostError> {
         let correlation_id = self.correlation_seq;
         self.correlation_seq = self.correlation_seq.wrapping_add(1);
 
         let frame = encode_request(request, correlation_id)?;
 
         for attempt in 0..2 {
-            let stream = match self.get_or_connect_stream().await {
+            let stream = match self.get_or_connect_stream(allow_spawn).await {
                 Ok(s) => s,
                 Err(e) => {
                     if attempt == 1 {
@@ -145,7 +170,7 @@ impl HostRelay {
                     user_agent: resolved_ua,
                     referer: resolved_ref,
                 };
-                match self.send_request(&ipc_req).await {
+                match self.send_request(&ipc_req, true).await {
                     Ok(IpcResponse::TaskCreated { task_id, uuid }) => {
                         HostResponse::task_created(task_id, uuid)
                     }
@@ -159,7 +184,7 @@ impl HostRelay {
             }
             BrowserRequest::QueryStatus { task_id } => {
                 let ipc_req = IpcRequest::QueryTask { task_id };
-                match self.send_request(&ipc_req).await {
+                match self.send_request(&ipc_req, false).await {
                     Ok(IpcResponse::TaskDetail { task }) => HostResponse::task_status(task),
                     Ok(IpcResponse::Error { message, .. }) => HostResponse::error(message),
                     Ok(other) => HostResponse::error(format!("Unexpected IPC response: {other:?}")),
@@ -171,7 +196,7 @@ impl HostRelay {
             }
             BrowserRequest::PauseTask { task_id } => {
                 let ipc_req = IpcRequest::PauseTask { task_id };
-                match self.send_request(&ipc_req).await {
+                match self.send_request(&ipc_req, true).await {
                     Ok(IpcResponse::TaskUpdated { .. }) => HostResponse::task_updated(),
                     Ok(IpcResponse::Error { message, .. }) => HostResponse::error(message),
                     Ok(other) => HostResponse::error(format!("Unexpected IPC response: {other:?}")),
@@ -183,7 +208,7 @@ impl HostRelay {
             }
             BrowserRequest::ResumeTask { task_id } => {
                 let ipc_req = IpcRequest::ResumeTask { task_id };
-                match self.send_request(&ipc_req).await {
+                match self.send_request(&ipc_req, true).await {
                     Ok(IpcResponse::TaskUpdated { .. }) => HostResponse::task_updated(),
                     Ok(IpcResponse::Error { message, .. }) => HostResponse::error(message),
                     Ok(other) => HostResponse::error(format!("Unexpected IPC response: {other:?}")),
@@ -201,7 +226,7 @@ impl HostRelay {
                     task_id,
                     delete_file,
                 };
-                match self.send_request(&ipc_req).await {
+                match self.send_request(&ipc_req, true).await {
                     Ok(IpcResponse::TaskCancelled { .. }) | Ok(IpcResponse::TaskUpdated { .. }) => {
                         HostResponse::task_updated()
                     }

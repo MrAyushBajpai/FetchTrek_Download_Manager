@@ -1,11 +1,11 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fetchtrek_ipc::{
-    decode_response, decode_telemetry, encode_request, IpcClient, IpcRequest, IpcResponse,
-    MessageType, TelemetrySnapshot,
+    connect_or_spawn_daemon, decode_response, decode_telemetry, encode_request, IpcClient,
+    IpcRequest, IpcResponse, MessageType, TelemetrySnapshot,
 };
 use slint::SharedString;
 use tokio::sync::mpsc;
@@ -39,7 +39,9 @@ pub enum UiCommand {
         cursor_rewind_kb: u32,
         sparse_preallocation: bool,
         global_speed_limit_bps: u64,
+        default_download_dir: Option<String>,
     },
+    ShutdownDaemon,
     PauseAll,
     ResumeAll,
 }
@@ -47,6 +49,21 @@ pub enum UiCommand {
 #[derive(Clone)]
 pub struct IpcBridgeHandle {
     pub command_tx: mpsc::Sender<UiCommand>,
+    pub shutting_down: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+    worker_done: Arc<AtomicBool>,
+}
+
+impl IpcBridgeHandle {
+    pub fn request_shutdown_and_wait(&self, max_wait: Duration) {
+        self.shutting_down.store(true, Ordering::Release);
+        let _ = self.command_tx.try_send(UiCommand::ShutdownDaemon);
+        self.shutdown_notify.notify_waiters();
+        let deadline = Instant::now() + max_wait;
+        while !self.worker_done.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 pub fn start_ipc_bridge(
@@ -54,7 +71,15 @@ pub fn start_ipc_bridge(
     settings_ref: Arc<RwLock<UserSettingsData>>,
 ) -> IpcBridgeHandle {
     let (command_tx, command_rx) = mpsc::channel(64);
-    let handle = IpcBridgeHandle { command_tx };
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+    let worker_done = Arc::new(AtomicBool::new(false));
+    let handle = IpcBridgeHandle {
+        command_tx,
+        shutting_down: Arc::clone(&shutting_down),
+        shutdown_notify: Arc::clone(&shutdown_notify),
+        worker_done: Arc::clone(&worker_done),
+    };
 
     std::thread::Builder::new()
         .name("fetchtrek-ipc-worker".to_string())
@@ -64,7 +89,14 @@ pub fn start_ipc_bridge(
                 .build()
                 .expect("Failed to build Tokio runtime for IPC bridge");
 
-            rt.block_on(run_bridge_worker(weak_window, settings_ref, command_rx));
+            rt.block_on(run_bridge_worker(
+                weak_window,
+                settings_ref,
+                command_rx,
+                shutting_down,
+                shutdown_notify,
+            ));
+            worker_done.store(true, Ordering::Release);
         })
         .expect("Failed to spawn IPC bridge background thread");
 
@@ -110,15 +142,35 @@ async fn run_bridge_worker(
     weak_window: slint::Weak<MainWindow>,
     settings_ref: Arc<RwLock<UserSettingsData>>,
     mut command_rx: mpsc::Receiver<UiCommand>,
+    shutting_down: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
 ) {
     let endpoint = fetchtrek_ipc::default_endpoint();
     let correlation_gen = Arc::new(AtomicU32::new(1));
     let mut backoff = Duration::from_millis(500);
+    let mut last_spawn_attempt: Option<Instant> = None;
 
     loop {
+        if shutting_down.load(Ordering::Acquire) {
+            return;
+        }
         set_ui_daemon_status(&weak_window, "Connecting...");
 
-        match IpcClient::connect(&endpoint).await {
+        let connect_res = match IpcClient::try_connect_once(&endpoint).await {
+            Ok(stream) => Ok(stream),
+            Err(_)
+                if !shutting_down.load(Ordering::Acquire)
+                    && last_spawn_attempt
+                        .map(|t| t.elapsed() >= Duration::from_secs(10))
+                        .unwrap_or(true) =>
+            {
+                last_spawn_attempt = Some(Instant::now());
+                connect_or_spawn_daemon(&endpoint).await
+            }
+            Err(e) => Err(e),
+        };
+
+        match connect_res {
             Ok(mut stream) => {
                 backoff = Duration::from_millis(500);
                 set_ui_daemon_status(&weak_window, "Connected");
@@ -130,6 +182,7 @@ async fn run_bridge_worker(
                     cursor_rewind_kb: s.cursor_rewind_kb.max(0) as u32,
                     sparse_preallocation: s.sparse_preallocation,
                     global_speed_limit_bps: (s.global_speed_limit_mb.max(0) as u64) * 1024 * 1024,
+                    default_download_dir: Some(s.default_download_path.clone()),
                 });
                 if let Some(req) = sync_req {
                     let corr = correlation_gen.fetch_add(1, Ordering::Relaxed);
@@ -215,6 +268,20 @@ async fn run_bridge_worker(
                         }
                         cmd_opt = command_rx.recv() => {
                             match cmd_opt {
+                                Some(UiCommand::ShutdownDaemon) => {
+                                    let _ = handle_ui_command(
+                                        UiCommand::ShutdownDaemon,
+                                        &mut stream,
+                                        &correlation_gen,
+                                    )
+                                    .await;
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(250),
+                                        stream.read_frame(),
+                                    )
+                                    .await;
+                                    return;
+                                }
                                 Some(cmd) => {
                                     if !handle_ui_command(cmd, &mut stream, &correlation_gen).await {
                                         break;
@@ -233,7 +300,14 @@ async fn run_bridge_worker(
             }
         }
 
-        sleep(backoff).await;
+        tokio::select! {
+            _ = shutdown_notify.notified() => {
+                if shutting_down.load(Ordering::Acquire) {
+                    return;
+                }
+            }
+            _ = sleep(backoff) => {}
+        }
         backoff = (backoff * 2).min(Duration::from_millis(4000));
     }
 }
@@ -279,12 +353,15 @@ async fn handle_ui_command(
             cursor_rewind_kb,
             sparse_preallocation,
             global_speed_limit_bps,
+            default_download_dir,
         } => vec![IpcRequest::UpdateConfig {
             max_active_tasks,
             cursor_rewind_kb,
             sparse_preallocation,
             global_speed_limit_bps,
+            default_download_dir,
         }],
+        UiCommand::ShutdownDaemon => vec![IpcRequest::Shutdown],
         UiCommand::PauseAll => vec![],
         UiCommand::ResumeAll => vec![],
     };

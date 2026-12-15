@@ -38,7 +38,7 @@ async fn resolve_torrent_meta(
         let possible_meta_paths = [
             dest.to_path_buf(),
             dest.with_extension("torrent"),
-            controller.default_download_dir.join(format!(
+            controller.get_default_download_dir().join(format!(
                 "{}.torrent",
                 magnet.display_name.as_deref().unwrap_or("download")
             )),

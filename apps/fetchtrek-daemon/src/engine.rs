@@ -23,6 +23,7 @@ use crate::error::DaemonError;
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub data_dir: PathBuf,
+    pub default_download_dir: PathBuf,
     pub ipc_endpoint: Option<String>,
     pub max_active_tasks: usize,
     pub global_bandwidth_limit_bps: Option<u64>,
@@ -31,8 +32,10 @@ pub struct DaemonConfig {
 
 impl DaemonConfig {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        let dir = data_dir.into();
         Self {
-            data_dir: data_dir.into(),
+            default_download_dir: dir.clone(),
+            data_dir: dir,
             ipc_endpoint: None,
             max_active_tasks: 5,
             global_bandwidth_limit_bps: None,
@@ -46,6 +49,51 @@ impl DaemonConfig {
     }
 }
 
+fn resolve_settings_file_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("APPDATA")
+            .ok()
+            .map(|d| PathBuf::from(d).join("FetchTrek").join("settings.json"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var("HOME").ok().map(|h| {
+            PathBuf::from(h)
+                .join(".config")
+                .join("fetchtrek")
+                .join("settings.json")
+        })
+    }
+}
+
+pub fn resolve_default_download_dir(fallback_dir: &std::path::Path) -> PathBuf {
+    if let Some(settings_path) = resolve_settings_file_path() {
+        if let Ok(content) = std::fs::read_to_string(settings_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                if let Some(dir) = val.get("default_download_path").and_then(|v| v.as_str()) {
+                    let trimmed = dir.trim();
+                    if !trimmed.is_empty() {
+                        return PathBuf::from(trimmed);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Ok(userprofile) = std::env::var("USERPROFILE") {
+        return PathBuf::from(userprofile).join("Downloads");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join("Downloads");
+    }
+
+    fallback_dir.to_path_buf()
+}
+
 impl Default for DaemonConfig {
     fn default() -> Self {
         let base_dir = std::env::var("LOCALAPPDATA")
@@ -53,8 +101,10 @@ impl Default for DaemonConfig {
             .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".fetchtrek")))
             .unwrap_or_else(|_| std::env::temp_dir().join("fetchtrek"));
 
+        let default_download_dir = resolve_default_download_dir(&base_dir);
         Self {
             data_dir: base_dir,
+            default_download_dir,
             ipc_endpoint: None,
             max_active_tasks: 5,
             global_bandwidth_limit_bps: None,
@@ -73,6 +123,7 @@ pub struct DaemonEngine {
     pub vault: Arc<dyn CredentialVault>,
     pub controller: Arc<TaskController>,
     pub shutdown_tx: broadcast::Sender<()>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
     accept_handle: Mutex<Option<JoinHandle<()>>>,
     telemetry_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -109,7 +160,7 @@ impl DaemonEngine {
             Arc::clone(&limiter),
             Arc::clone(&transport),
             config.max_active_tasks,
-            config.data_dir.clone(),
+            config.default_download_dir.clone(),
         ));
         controller.set_vault(Arc::clone(&vault));
 
@@ -131,6 +182,7 @@ impl DaemonEngine {
             vault,
             controller,
             shutdown_tx: shutdown_tx.clone(),
+            shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             accept_handle: Mutex::new(None),
             telemetry_handle: Mutex::new(None),
         });
@@ -208,6 +260,14 @@ impl DaemonEngine {
         *engine.accept_handle.lock().await = Some(accept_handle);
 
         Ok(engine)
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown_notify.notify_one();
+    }
+
+    pub async fn wait_for_shutdown(&self) {
+        self.shutdown_notify.notified().await;
     }
 
     pub async fn shutdown(&self) -> Result<(), DaemonError> {
@@ -505,6 +565,7 @@ async fn dispatch_ipc_frame(engine: &DaemonEngine, frame: &IpcFrame) -> IpcFrame
                 cursor_rewind_kb,
                 sparse_preallocation,
                 global_speed_limit_bps,
+                default_download_dir,
             },
             corr,
         )) => {
@@ -513,9 +574,14 @@ async fn dispatch_ipc_frame(engine: &DaemonEngine, frame: &IpcFrame) -> IpcFrame
                 max_active_tasks,
                 cursor_rewind_kb,
                 sparse_preallocation,
+                default_download_dir.as_deref(),
             );
             engine.controller.check_and_start_next_queued().await;
             (IpcResponse::ConfigUpdated, corr)
+        }
+        Ok((IpcRequest::Shutdown, corr)) => {
+            engine.request_shutdown();
+            (IpcResponse::ShuttingDown, corr)
         }
         Err(_) if frame.header.message_id == OP_PING => (IpcResponse::Pong, correlation_id),
         Err(e) => (

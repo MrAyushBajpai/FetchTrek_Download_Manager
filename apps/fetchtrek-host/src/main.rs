@@ -27,7 +27,7 @@ async fn main() {
             print_help();
         }
         CliCommand::PingDaemon => {
-            let mut relay = HostRelay::default_endpoint();
+            let mut relay = HostRelay::default_endpoint().with_auto_spawn(false);
             match relay.ping_daemon().await {
                 Ok(duration) => {
                     println!("Daemon ping ok ({:?})", duration);

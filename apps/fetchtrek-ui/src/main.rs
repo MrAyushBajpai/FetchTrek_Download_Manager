@@ -1,15 +1,24 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use fetchtrek_ipc::TaskSummary;
 use fetchtrek_types::TaskState;
 use fetchtrek_ui::clipboard;
 use fetchtrek_ui::config;
-use fetchtrek_ui::ipc_bridge::{self, UiCommand};
+use fetchtrek_ui::ipc_bridge::{self, IpcBridgeHandle, UiCommand};
 use fetchtrek_ui::store::{init_store, with_store, with_store_mut};
 use fetchtrek_ui::tray::{self, TrayAction};
 use fetchtrek_ui::*;
 use slint::VecModel;
+
+fn perform_clean_shutdown(bridge: &IpcBridgeHandle) {
+    bridge.request_shutdown_and_wait(Duration::from_millis(400));
+    tray::shutdown_tray();
+    let _ = slint::quit_event_loop();
+}
 
 fn create_initial_mock_summaries() -> Vec<TaskSummary> {
     vec![
@@ -234,6 +243,22 @@ fn reveal_in_file_manager(path: &str) {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    let args: Vec<String> = std::env::args().collect();
+    let load_mock_data = args.iter().any(|a| a == "--mock-data" || a == "--demo");
+    let show_modal_flag = args
+        .iter()
+        .any(|a| a == "--show-add-modal" || a == "--show-settings-modal");
+
+    // Single-instance guard for normal interactive launches (skips screenshot/demo runs)
+    let _single_instance_guard = if !load_mock_data && !show_modal_flag {
+        match tray::acquire_single_instance() {
+            Some(guard) => Some(guard),
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
+
     let main_window = MainWindow::new()?;
     let tasks_model = Rc::new(VecModel::<TaskRowData>::default());
 
@@ -247,9 +272,12 @@ fn main() -> Result<(), slint::PlatformError> {
     main_window.set_settings_data(to_slint_settings(&initial_settings));
     apply_ui_settings(&main_window, &initial_settings);
 
-    // Intercept window close request for minimize-to-tray lifecycle
+    let bridge = ipc_bridge::start_ipc_bridge(main_window.as_weak(), current_settings.clone());
+
+    // Intercept window close request for minimize-to-tray or clean full shutdown
     {
         let settings_for_close = current_settings.clone();
+        let close_bridge = bridge.clone();
         main_window.window().on_close_requested(move || {
             let minimize = settings_for_close
                 .read()
@@ -258,13 +286,11 @@ fn main() -> Result<(), slint::PlatformError> {
             if minimize {
                 slint::CloseRequestResponse::HideWindow
             } else {
-                std::process::exit(0);
+                perform_clean_shutdown(&close_bridge);
+                slint::CloseRequestResponse::HideWindow
             }
         });
     }
-
-    let args: Vec<String> = std::env::args().collect();
-    let load_mock_data = args.iter().any(|a| a == "--mock-data" || a == "--demo");
 
     if load_mock_data {
         with_store_mut(|st| {
@@ -300,17 +326,17 @@ fn main() -> Result<(), slint::PlatformError> {
         main_window.set_show_settings_modal(true);
     }
 
-    let bridge = ipc_bridge::start_ipc_bridge(main_window.as_weak(), current_settings.clone());
-
     // Initialize System Tray
     {
         let weak_win = main_window.as_weak();
+        let tray_bridge = bridge.clone();
         let tray_cmd_tx = bridge.command_tx.clone();
         tray::init_tray(move |action| match action {
             TrayAction::ShowWindow => {
                 let weak = weak_win.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(win) = weak.upgrade() {
+                        win.window().set_minimized(false);
                         let _ = win.show();
                     }
                 });
@@ -334,7 +360,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 });
             }
             TrayAction::Quit => {
-                std::process::exit(0);
+                perform_clean_shutdown(&tray_bridge);
             }
         });
     }
@@ -769,6 +795,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     cursor_rewind_kb: updated.cursor_rewind_kb.max(0) as u32,
                     sparse_preallocation: updated.sparse_preallocation,
                     global_speed_limit_bps: (updated.global_speed_limit_mb as u64) * 1024 * 1024,
+                    default_download_dir: Some(updated.default_download_path.clone()),
                 });
                 let _ = config::save_settings(&updated);
                 if let Ok(mut lock) = settings_ref.write() {
@@ -847,5 +874,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    main_window.run()
+    let res = main_window.run();
+    tray::shutdown_tray();
+    res
 }
