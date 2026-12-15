@@ -193,13 +193,8 @@ fn test_recovery_latency_and_quick_check_gate() {
 
     assert_eq!(recovered.len(), num_tasks as usize);
 
-    // Acceptance requirement: total recovery finishes in < 15ms locally.
-    // CI runners are virtualized and can show higher jitter under load.
-    let latency_budget = if std::env::var_os("GITHUB_ACTIONS").is_some() {
-        Duration::from_millis(30)
-    } else {
-        Duration::from_millis(15)
-    };
+    // Acceptance requirement: total recovery finishes in < 15ms
+    let latency_budget = Duration::from_millis(15);
     assert!(
         elapsed < latency_budget,
         "Total crash recovery must finish in < {:?}, took: {:?}",

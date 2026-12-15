@@ -71,7 +71,5 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --workspace
 
-      - name: Run Performance Gates (Release)
-        run: |
-          cargo test --release -p fetchtrek-core --test m1_linerate_benchmark
-          cargo test --release -p fetchtrek-daemon --test m5_ga_gate
+      - name: Run Performance & Release Suite
+        run: cargo test --release -p fetchtrek-core -p fetchtrek-storage -p fetchtrek-persistence -p fetchtrek-protocols -p fetchtrek-daemon

@@ -15,7 +15,31 @@ use fetchtrek_ui::store::{
     MIN_PROGRESS_WIDTH, MIN_SIZE_WIDTH,
 };
 use fetchtrek_ui::{DesignTokens, MainWindow, TaskDisplayStatus, TaskRowData};
+use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::{ComponentHandle, Model, VecModel};
+
+struct HeadlessTestPlatform;
+
+impl slint::platform::Platform for HeadlessTestPlatform {
+    fn create_window_adapter(
+        &self,
+    ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+        Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+    }
+}
+
+fn create_test_window() -> MainWindow {
+    std::thread_local! {
+        static PLATFORM_INITIALIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    PLATFORM_INITIALIZED.with(|ready| {
+        if !ready.get() {
+            let _ = slint::platform::set_platform(Box::new(HeadlessTestPlatform));
+            ready.set(true);
+        }
+    });
+    MainWindow::new().expect("MainWindow::new failed")
+}
 
 fn make_test_summaries() -> Vec<TaskSummary> {
     vec![
@@ -84,17 +108,7 @@ fn make_test_summaries() -> Vec<TaskSummary> {
 
 #[test]
 fn test_ui_store_filtering_and_selection() {
-    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
-        Ok(Ok(w)) => w,
-        Ok(Err(e)) => {
-            eprintln!("Skipping UI window test in headless environment without display: {e}");
-            return;
-        }
-        Err(_) => {
-            eprintln!("Skipping UI window test: backend platform initialization panicked");
-            return;
-        }
-    };
+    let window = create_test_window();
     let model = Rc::new(VecModel::<TaskRowData>::default());
     let mut store = TaskStore::new(model.clone());
 
@@ -228,17 +242,7 @@ fn test_format_eta_unknown_total_bytes_returns_placeholder() {
 
 #[test]
 fn test_apply_telemetry_updates_total_bytes_progress_eta_and_chunks() {
-    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
-        Ok(Ok(w)) => w,
-        Ok(Err(e)) => {
-            eprintln!("Skipping UI window test in headless environment without display: {e}");
-            return;
-        }
-        Err(_) => {
-            eprintln!("Skipping UI window test: backend platform initialization panicked");
-            return;
-        }
-    };
+    let window = create_test_window();
     let model = Rc::new(VecModel::<TaskRowData>::default());
     let mut store = TaskStore::new(model.clone());
 
@@ -288,17 +292,7 @@ fn test_apply_telemetry_updates_total_bytes_progress_eta_and_chunks() {
 
 #[test]
 fn test_sync_tasks_reconciles_completion_and_preserves_history_and_selection() {
-    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
-        Ok(Ok(w)) => w,
-        Ok(Err(e)) => {
-            eprintln!("Skipping UI window test in headless environment without display: {e}");
-            return;
-        }
-        Err(_) => {
-            eprintln!("Skipping UI window test: backend platform initialization panicked");
-            return;
-        }
-    };
+    let window = create_test_window();
     let model = Rc::new(VecModel::<TaskRowData>::default());
     let mut store = TaskStore::new(model.clone());
 
@@ -394,17 +388,7 @@ fn test_should_refresh_on_response() {
 
 #[test]
 fn test_sync_tasks_drops_stale_ids_and_adopts_daemon_id() {
-    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
-        Ok(Ok(w)) => w,
-        Ok(Err(e)) => {
-            eprintln!("Skipping UI window test in headless environment without display: {e}");
-            return;
-        }
-        Err(_) => {
-            eprintln!("Skipping UI window test: backend platform initialization panicked");
-            return;
-        }
-    };
+    let window = create_test_window();
     let model = Rc::new(VecModel::<TaskRowData>::default());
     let mut store = TaskStore::new(model.clone());
 
@@ -429,17 +413,7 @@ fn test_sync_tasks_drops_stale_ids_and_adopts_daemon_id() {
 
 #[test]
 fn test_remove_task_and_post_cancel_sync_drops_stale_telemetry_and_failed_tasks() {
-    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
-        Ok(Ok(w)) => w,
-        Ok(Err(e)) => {
-            eprintln!("Skipping UI window test in headless environment without display: {e}");
-            return;
-        }
-        Err(_) => {
-            eprintln!("Skipping UI window test: backend platform initialization panicked");
-            return;
-        }
-    };
+    let window = create_test_window();
     let model = Rc::new(VecModel::<TaskRowData>::default());
     let mut store = TaskStore::new(model.clone());
 
@@ -489,10 +463,7 @@ fn test_remove_task_and_post_cancel_sync_drops_stale_telemetry_and_failed_tasks(
 
 #[test]
 fn test_focus_task_separates_inspect_from_batch_selection_and_arrow_keys() {
-    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
-        Ok(Ok(w)) => w,
-        Ok(Err(_)) | Err(_) => return,
-    };
+    let window = create_test_window();
     let model = Rc::new(VecModel::<TaskRowData>::default());
     let mut store = TaskStore::new(model.clone());
     store.set_initial_tasks(make_test_summaries(), &window);
@@ -538,10 +509,7 @@ fn test_protocol_filtering_and_theme_tokens() {
         ]
     );
 
-    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
-        Ok(Ok(w)) => w,
-        Ok(Err(_)) | Err(_) => return,
-    };
+    let window = create_test_window();
     let model = Rc::new(VecModel::<TaskRowData>::default());
     let mut store = TaskStore::new(model.clone());
 
@@ -623,10 +591,7 @@ fn test_extract_file_type_whitelist_and_misc_fallback() {
 
 #[test]
 fn test_column_widths_persistence_and_auto_fit() {
-    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
-        Ok(Ok(w)) => w,
-        Ok(Err(_)) | Err(_) => return,
-    };
+    let window = create_test_window();
     let model = Rc::new(VecModel::<TaskRowData>::default());
     let mut store = TaskStore::new(model);
 
@@ -690,10 +655,7 @@ fn test_column_widths_persistence_and_auto_fit() {
 
 #[test]
 fn test_real_segments_and_last_error_inspector_projection() {
-    let window = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(MainWindow::new)) {
-        Ok(Ok(w)) => w,
-        Ok(Err(_)) | Err(_) => return,
-    };
+    let window = create_test_window();
     let model = Rc::new(VecModel::<TaskRowData>::default());
     let mut store = TaskStore::new(model);
     store.notifications_enabled = false;

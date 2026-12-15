@@ -210,24 +210,15 @@ pub async fn execute_segmented_transfer(
                     let remaining = cur_limit - cur_pos + 1;
                     let max_read = (remaining as usize).min(SLAB_SIZE);
 
-                    tokio::select! {
-                        _ = cancel_rx_worker.changed() => {
-                            if *cancel_rx_worker.borrow() {
-                                return Ok(());
-                            }
-                        }
-                        _ = slab_pool.wait_for_backpressure_relief() => {}
+                    slab_pool.wait_for_backpressure_relief().await;
+                    if *cancel_rx_worker.borrow() {
+                        return Ok(());
                     }
 
-                    let mut slab = tokio::select! {
-                        _ = cancel_rx_worker.changed() => {
-                            if *cancel_rx_worker.borrow() {
-                                return Ok(());
-                            }
-                            continue;
-                        }
-                        s = slab_pool.acquire_async() => s,
-                    };
+                    let mut slab = slab_pool.acquire_async().await;
+                    if *cancel_rx_worker.borrow() {
+                        return Ok(());
+                    }
 
                     let buf = slab.as_mut_slice();
                     let n = tokio::select! {
