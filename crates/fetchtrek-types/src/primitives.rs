@@ -140,3 +140,67 @@ impl fmt::Display for SegmentStatus {
         }
     }
 }
+
+/// Strategy used to organize default-root downloads into subfolders.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[repr(u8)]
+pub enum OrganizationMode {
+    #[default]
+    None = 0,
+    ByDate = 1,
+    ByCategory = 2,
+    ByExtension = 3,
+}
+
+impl OrganizationMode {
+    pub const fn as_u8(&self) -> u8 {
+        *self as u8
+    }
+
+    pub const fn as_i32(&self) -> i32 {
+        *self as i32
+    }
+
+    pub const fn from_i32(value: i32) -> Self {
+        match value {
+            1 => Self::ByDate,
+            2 => Self::ByCategory,
+            3 => Self::ByExtension,
+            _ => Self::None,
+        }
+    }
+}
+
+impl TryFrom<u8> for OrganizationMode {
+    type Error = ();
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::None),
+            1 => Ok(Self::ByDate),
+            2 => Ok(Self::ByCategory),
+            3 => Ok(Self::ByExtension),
+            _ => Err(()),
+        }
+    }
+}
+
+impl fmt::Display for OrganizationMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => write!(f, "none"),
+            Self::ByDate => write!(f, "by_date"),
+            Self::ByCategory => write!(f, "by_category"),
+            Self::ByExtension => write!(f, "by_extension"),
+        }
+    }
+}
+
+/// Centralized download organization configuration (extensible for future rule/template options).
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct OrganizationConfig {
+    pub mode: OrganizationMode,
+}

@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use fetchtrek_ipc::TaskSummary;
-use fetchtrek_types::TaskState;
+use fetchtrek_types::{OrganizationMode, TaskState};
 use fetchtrek_ui::clipboard;
 use fetchtrek_ui::config;
 use fetchtrek_ui::ipc_bridge::{self, IpcBridgeHandle, UiCommand};
@@ -113,6 +113,7 @@ fn to_slint_settings(s: &config::UserSettingsData) -> UserSettingsData {
         global_speed_limit_mb: s.global_speed_limit_mb,
         max_active_tasks: s.max_active_tasks,
         default_connections: s.default_connections,
+        organization_mode: s.organization_mode.as_i32(),
     }
 }
 
@@ -173,6 +174,7 @@ fn non_empty_opt(s: &str) -> Option<String> {
 struct SubmitTaskSpec<'a> {
     url: &'a str,
     dest_dir: &'a str,
+    default_download_dir: &'a str,
     explicit_filename: Option<&'a str>,
     connections: Option<usize>,
     user_agent: Option<String>,
@@ -190,24 +192,13 @@ fn submit_url_task(cmd_tx: &tokio::sync::mpsc::Sender<UiCommand>, spec: SubmitTa
         .explicit_filename
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let filename = if let Some(name) = explicit {
-        Some(name.to_string())
-    } else {
-        url.rsplit(['/', '\\'])
-            .next()
-            .filter(|s| !s.is_empty())
-            .map(|s| s.split('?').next().unwrap_or(s).to_string())
-    };
-    let task_name = filename
-        .clone()
-        .unwrap_or_else(|| "download.bin".to_string());
-    let dest_path =
-        config::resolve_destination_file_path(spec.dest_dir.trim(), &task_name, explicit.is_some());
+    let destination_path =
+        config::resolve_submission_destination(spec.dest_dir, spec.default_download_dir, explicit);
 
     let _ = cmd_tx.try_send(UiCommand::AddTask {
         url,
-        destination_path: Some(dest_path),
-        filename,
+        destination_path,
+        filename: explicit.map(str::to_string),
         connections: spec.connections,
         user_agent: spec.user_agent,
         referer: spec.referer,
@@ -615,16 +606,22 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let weak_win = main_window.as_weak();
         let cmd_tx = bridge.command_tx.clone();
+        let settings_ref = current_settings.clone();
         main_window.on_add_modal_submit(move |form| {
             if let Some(win) = weak_win.upgrade() {
                 win.set_show_add_modal(false);
                 let conns = Some(form.connections.max(1) as usize);
+                let default_dir = settings_ref
+                    .read()
+                    .map(|s| s.default_download_path.clone())
+                    .unwrap_or_else(|_| config::get_default_download_dir());
                 match form.active_tab {
                     0 => submit_url_task(
                         &cmd_tx,
                         SubmitTaskSpec {
                             url: &form.url,
                             dest_dir: &form.destination_path,
+                            default_download_dir: &default_dir,
                             explicit_filename: Some(&form.filename),
                             connections: conns,
                             user_agent: non_empty_opt(&form.user_agent),
@@ -639,6 +636,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 SubmitTaskSpec {
                                     url: &url,
                                     dest_dir: &form.destination_path,
+                                    default_download_dir: &default_dir,
                                     connections: conns,
                                     ..Default::default()
                                 },
@@ -653,6 +651,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                     SubmitTaskSpec {
                                         url: &url,
                                         dest_dir: &form.destination_path,
+                                        default_download_dir: &default_dir,
                                         connections: conns,
                                         ..Default::default()
                                     },
@@ -745,6 +744,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     .read()
                     .map(|s| s.column_widths)
                     .unwrap_or_default();
+                let organization_mode = OrganizationMode::from_i32(data.organization_mode);
                 let updated = config::UserSettingsData {
                     theme_mode: data.theme_mode,
                     reduce_motion: data.reduce_motion,
@@ -756,6 +756,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     global_speed_limit_mb: data.global_speed_limit_mb.max(0),
                     max_active_tasks: data.max_active_tasks.clamp(1, 16),
                     default_connections: data.default_connections.clamp(1, 32),
+                    organization_mode,
                     column_widths: existing_column_widths,
                 };
                 apply_ui_settings(&win, &updated);
@@ -765,6 +766,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     sparse_preallocation: updated.sparse_preallocation,
                     global_speed_limit_bps: (updated.global_speed_limit_mb as u64) * 1024 * 1024,
                     default_download_dir: Some(updated.default_download_path.clone()),
+                    organization_mode: updated.organization_mode,
                 });
                 let _ = config::save_settings(&updated);
                 if let Ok(mut lock) = settings_ref.write() {

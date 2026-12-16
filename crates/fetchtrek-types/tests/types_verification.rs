@@ -1,6 +1,7 @@
 use fetchtrek_types::{
     transition, ByteRange, ErrorClassification, FetchTrekError, InvalidTransitionError, IpcError,
-    MediaError, NetworkError, Protocol, SegmentStatus, StorageError, TaskEvent, TaskId, TaskState,
+    MediaError, NetworkError, OrganizationConfig, OrganizationMode, Protocol, SegmentStatus,
+    StorageError, TaskEvent, TaskId, TaskState,
 };
 
 #[test]
@@ -328,4 +329,27 @@ fn test_error_classification_and_recovery() {
         );
         assert!(!unified.is_recoverable());
     }
+}
+
+#[test]
+fn test_organization_mode_representations_and_defaults() {
+    assert_eq!(OrganizationMode::default(), OrganizationMode::None);
+    assert_eq!(OrganizationConfig::default().mode, OrganizationMode::None);
+
+    for (raw, mode, label) in [
+        (0u8, OrganizationMode::None, "none"),
+        (1u8, OrganizationMode::ByDate, "by_date"),
+        (2u8, OrganizationMode::ByCategory, "by_category"),
+        (3u8, OrganizationMode::ByExtension, "by_extension"),
+    ] {
+        assert_eq!(OrganizationMode::try_from(raw), Ok(mode));
+        assert_eq!(mode.as_u8(), raw);
+        assert_eq!(mode.as_i32(), raw as i32);
+        assert_eq!(OrganizationMode::from_i32(raw as i32), mode);
+        assert_eq!(mode.to_string(), label);
+    }
+
+    assert!(OrganizationMode::try_from(99).is_err());
+    assert_eq!(OrganizationMode::from_i32(-1), OrganizationMode::None);
+    assert_eq!(OrganizationMode::from_i32(99), OrganizationMode::None);
 }

@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,7 +14,7 @@ use fetchtrek_persistence::{
     PersistenceError, SegmentCheckpoint, TaskRecord, TaskSegmentRecord,
 };
 use fetchtrek_storage::{AsyncStorage, PositionalStorage, SlabPool};
-use fetchtrek_types::{ByteRange, TaskState};
+use fetchtrek_types::{ByteRange, OrganizationConfig, OrganizationMode, TaskState};
 use tokio::sync::{watch, RwLock};
 use tokio::task::JoinHandle;
 
@@ -290,6 +290,19 @@ pub fn validate_destination_path(dest: &std::path::Path) -> Result<(), DaemonErr
     Ok(())
 }
 
+/// Normalizes path keys for collision comparison (case-insensitive on Windows).
+fn collision_path_key(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        s.replace('/', "\\").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s.into_owned()
+    }
+}
+
 /// Derives task-specific staging file path `.fetchtrek_temp_<task_id>.part` in destination directory.
 pub fn task_staging_path(dest: &std::path::Path, task_id: i64) -> PathBuf {
     let parent = dest.parent().unwrap_or_else(|| std::path::Path::new("."));
@@ -419,6 +432,7 @@ pub struct TaskController {
     pub cursor_rewind_bytes: AtomicU64,
     pub sparse_preallocation: AtomicBool,
     pub default_download_dir: Arc<std::sync::RwLock<PathBuf>>,
+    pub organization_config: Arc<std::sync::RwLock<OrganizationConfig>>,
     pub transition_locks: Arc<tokio::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
     pub simulate_rename_failure: Arc<AtomicBool>,
     pub session_notify: Arc<tokio::sync::Notify>,
@@ -448,6 +462,7 @@ impl TaskController {
             cursor_rewind_bytes: AtomicU64::new(fetchtrek_persistence::CLUSTER_SIZE),
             sparse_preallocation: AtomicBool::new(true),
             default_download_dir: Arc::new(std::sync::RwLock::new(default_download_dir)),
+            organization_config: Arc::new(std::sync::RwLock::new(OrganizationConfig::default())),
             transition_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             simulate_rename_failure: Arc::new(AtomicBool::new(false)),
             session_notify: Arc::new(tokio::sync::Notify::new()),
@@ -480,12 +495,26 @@ impl TaskController {
         }
     }
 
+    pub fn get_organization_config(&self) -> OrganizationConfig {
+        self.organization_config
+            .read()
+            .map(|c| *c)
+            .unwrap_or_default()
+    }
+
+    pub fn set_organization_config(&self, config: OrganizationConfig) {
+        if let Ok(mut guard) = self.organization_config.write() {
+            *guard = config;
+        }
+    }
+
     pub fn apply_runtime_config(
         &self,
         max_active_tasks: usize,
         cursor_rewind_kb: u32,
         sparse_preallocation: bool,
         default_download_dir: Option<&str>,
+        organization_mode: OrganizationMode,
     ) {
         self.max_concurrent_tasks
             .store(max_active_tasks.clamp(1, 16), Ordering::Release);
@@ -499,6 +528,9 @@ impl TaskController {
                 self.set_default_download_dir(PathBuf::from(trimmed));
             }
         }
+        self.set_organization_config(OrganizationConfig {
+            mode: organization_mode,
+        });
     }
 
     pub(crate) async fn run_db<F, R>(&self, f: F) -> Result<R, DaemonError>
@@ -590,17 +622,47 @@ impl TaskController {
         };
         validate_filename(&resolved_filename)?;
 
-        let resolved_dest = match destination_path {
-            Some(dest_str) => {
-                let p = PathBuf::from(dest_str);
-                if p.is_dir() || dest_str.ends_with('/') || dest_str.ends_with('\\') {
-                    p.join(&resolved_filename)
-                } else {
-                    p
-                }
-            }
-            None => self.get_default_download_dir().join(&resolved_filename),
-        };
+        let existing_dests: HashSet<String> =
+            if destination_path.map(str::trim).is_none_or(str::is_empty) {
+                self.run_db(|db| {
+                    Ok(db
+                        .list_tasks(None)?
+                        .into_iter()
+                        .filter(|t| t.status != TaskState::FatalError)
+                        .map(|t| collision_path_key(Path::new(&t.destination_path)))
+                        .collect())
+                })
+                .await?
+            } else {
+                HashSet::new()
+            };
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let configured_root = self.get_default_download_dir();
+        let org_config = self.get_organization_config();
+        let resolved_dest = crate::organizer::resolve_destination(
+            crate::organizer::ResolveDestinationInput {
+                configured_root: &configured_root,
+                explicit_destination: destination_path,
+                resolved_filename: &resolved_filename,
+                mime_type: probe_res.mime_type.as_deref(),
+                config: org_config,
+                timestamp_secs: now_secs,
+            },
+            |candidate| {
+                candidate.exists()
+                    || task_backup_path(candidate).exists()
+                    || existing_dests.contains(&collision_path_key(candidate))
+            },
+        )?;
+        let resolved_filename = resolved_dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&resolved_filename)
+            .to_string();
         validate_destination_path(&resolved_dest)?;
 
         let uuid = format!(
@@ -795,8 +857,13 @@ impl TaskController {
                 return Ok(());
             }
 
-            // 3. Staging file allocation for HTTP (respecting sparse_preallocation & single-stream reset)
+            // 3. Staging file allocation for HTTP (ensure organized parent dirs exist first)
             let staging_path = task_staging_path(&dest_path, task_id);
+            if let Some(parent) = staging_path.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(DaemonError::Io)?;
+            }
             if use_single_stream {
                 self_clone
                     .storage
@@ -810,9 +877,6 @@ impl TaskController {
                     .await
                     .map_err(DaemonError::Storage)?;
             } else {
-                if let Some(parent) = staging_path.parent() {
-                    let _ = tokio::fs::create_dir_all(parent).await;
-                }
                 tokio::fs::OpenOptions::new()
                     .create(true)
                     .write(true)

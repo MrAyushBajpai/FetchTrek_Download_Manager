@@ -4,7 +4,7 @@ use fetchtrek_ipc::{
     MessageType, TaskProgress, TaskSummary, TelemetryBroadcaster, TelemetrySnapshot,
     OP_TELEMETRY_EVENT,
 };
-use fetchtrek_types::TaskState;
+use fetchtrek_types::{OrganizationMode, TaskState};
 
 #[test]
 fn test_rpc_codec_round_trip() {
@@ -42,6 +42,7 @@ fn test_rpc_codec_round_trip() {
             sparse_preallocation: true,
             global_speed_limit_bps: 0,
             default_download_dir: Some("C:/Users/tester/Downloads".into()),
+            organization_mode: OrganizationMode::ByCategory,
         },
         IpcRequest::Shutdown,
     ];

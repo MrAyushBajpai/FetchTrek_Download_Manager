@@ -7,6 +7,7 @@ use fetchtrek_ipc::{
     connect_or_spawn_daemon, decode_response, decode_telemetry, encode_request, IpcClient,
     IpcRequest, IpcResponse, MessageType, TelemetrySnapshot,
 };
+use fetchtrek_types::OrganizationMode;
 use slint::SharedString;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
@@ -40,6 +41,7 @@ pub enum UiCommand {
         sparse_preallocation: bool,
         global_speed_limit_bps: u64,
         default_download_dir: Option<String>,
+        organization_mode: OrganizationMode,
     },
     ShutdownDaemon,
     PauseAll,
@@ -183,6 +185,7 @@ async fn run_bridge_worker(
                     sparse_preallocation: s.sparse_preallocation,
                     global_speed_limit_bps: (s.global_speed_limit_mb.max(0) as u64) * 1024 * 1024,
                     default_download_dir: Some(s.default_download_path.clone()),
+                    organization_mode: s.organization_mode,
                 });
                 if let Some(req) = sync_req {
                     let corr = correlation_gen.fetch_add(1, Ordering::Relaxed);
@@ -354,12 +357,14 @@ async fn handle_ui_command(
             sparse_preallocation,
             global_speed_limit_bps,
             default_download_dir,
+            organization_mode,
         } => vec![IpcRequest::UpdateConfig {
             max_active_tasks,
             cursor_rewind_kb,
             sparse_preallocation,
             global_speed_limit_bps,
             default_download_dir,
+            organization_mode,
         }],
         UiCommand::ShutdownDaemon => vec![IpcRequest::Shutdown],
         UiCommand::PauseAll => vec![],

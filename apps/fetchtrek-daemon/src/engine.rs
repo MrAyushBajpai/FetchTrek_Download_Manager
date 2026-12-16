@@ -11,7 +11,7 @@ use fetchtrek_ipc::{
 use fetchtrek_persistence::{lazy_vault, CredentialVault, Database, PersistenceError, TaskRecord};
 use fetchtrek_protocols::HttpTransport;
 use fetchtrek_storage::{PositionalStorage, SlabPool};
-use fetchtrek_types::TaskState;
+use fetchtrek_types::{OrganizationConfig, TaskState};
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 
@@ -26,6 +26,7 @@ pub struct DaemonConfig {
     pub max_active_tasks: usize,
     pub global_bandwidth_limit_bps: Option<u64>,
     pub slab_pool_size_mb: usize,
+    pub organization: OrganizationConfig,
 }
 
 impl DaemonConfig {
@@ -38,6 +39,7 @@ impl DaemonConfig {
             max_active_tasks: 5,
             global_bandwidth_limit_bps: None,
             slab_pool_size_mb: 16,
+            organization: OrganizationConfig::default(),
         }
     }
 
@@ -66,30 +68,52 @@ fn resolve_settings_file_path() -> Option<PathBuf> {
 }
 
 pub fn resolve_default_download_dir(fallback_dir: &std::path::Path) -> PathBuf {
+    resolve_startup_settings(fallback_dir).0
+}
+
+fn resolve_startup_settings(fallback_dir: &std::path::Path) -> (PathBuf, OrganizationConfig) {
+    let mut download_dir = None;
+    let mut org_config = OrganizationConfig::default();
+
     if let Some(settings_path) = resolve_settings_file_path() {
         if let Ok(content) = std::fs::read_to_string(settings_path) {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(dir) = val.get("default_download_path").and_then(|v| v.as_str()) {
-                    let trimmed = dir.trim();
-                    if !trimmed.is_empty() {
-                        return PathBuf::from(trimmed);
+                if let Some(dir) = val
+                    .get("default_download_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    download_dir = Some(PathBuf::from(dir));
+                }
+                if let Some(mode_val) = val.get("organization_mode") {
+                    if let Ok(mode) = serde_json::from_value::<fetchtrek_types::OrganizationMode>(
+                        mode_val.clone(),
+                    ) {
+                        org_config.mode = mode;
+                    } else if let Some(n) = mode_val.as_i64() {
+                        org_config.mode = fetchtrek_types::OrganizationMode::from_i32(n as i32);
                     }
                 }
             }
         }
     }
 
-    #[cfg(target_os = "windows")]
-    if let Ok(userprofile) = std::env::var("USERPROFILE") {
-        return PathBuf::from(userprofile).join("Downloads");
-    }
+    let resolved_dir = download_dir.unwrap_or_else(|| {
+        #[cfg(target_os = "windows")]
+        if let Ok(userprofile) = std::env::var("USERPROFILE") {
+            return PathBuf::from(userprofile).join("Downloads");
+        }
 
-    #[cfg(not(target_os = "windows"))]
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join("Downloads");
-    }
+        #[cfg(not(target_os = "windows"))]
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join("Downloads");
+        }
 
-    fallback_dir.to_path_buf()
+        fallback_dir.to_path_buf()
+    });
+
+    (resolved_dir, org_config)
 }
 
 impl Default for DaemonConfig {
@@ -99,7 +123,7 @@ impl Default for DaemonConfig {
             .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".fetchtrek")))
             .unwrap_or_else(|_| std::env::temp_dir().join("fetchtrek"));
 
-        let default_download_dir = resolve_default_download_dir(&base_dir);
+        let (default_download_dir, organization) = resolve_startup_settings(&base_dir);
         Self {
             data_dir: base_dir,
             default_download_dir,
@@ -107,6 +131,7 @@ impl Default for DaemonConfig {
             max_active_tasks: 5,
             global_bandwidth_limit_bps: None,
             slab_pool_size_mb: 16,
+            organization,
         }
     }
 }
@@ -161,6 +186,7 @@ impl DaemonEngine {
             config.default_download_dir.clone(),
         ));
         controller.set_vault(Arc::clone(&vault));
+        controller.set_organization_config(config.organization);
 
         // 6. Bind IPC Server to configured endpoint
         let endpoint = config.ipc_endpoint.clone().unwrap_or_else(default_endpoint);
@@ -590,6 +616,7 @@ async fn dispatch_ipc_frame(engine: &DaemonEngine, frame: &IpcFrame) -> IpcFrame
                 sparse_preallocation,
                 global_speed_limit_bps,
                 default_download_dir,
+                organization_mode,
             },
             corr,
         )) => {
@@ -599,6 +626,7 @@ async fn dispatch_ipc_frame(engine: &DaemonEngine, frame: &IpcFrame) -> IpcFrame
                 cursor_rewind_kb,
                 sparse_preallocation,
                 default_download_dir.as_deref(),
+                organization_mode,
             );
             engine.controller.check_and_start_next_queued().await;
             (IpcResponse::ConfigUpdated, corr)

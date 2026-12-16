@@ -1,6 +1,7 @@
+use fetchtrek_types::OrganizationMode;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -40,6 +41,8 @@ pub struct UserSettingsData {
     pub max_active_tasks: i32,
     pub default_connections: i32,
     #[serde(default)]
+    pub organization_mode: OrganizationMode,
+    #[serde(default)]
     pub column_widths: ColumnWidthsData,
 }
 
@@ -57,6 +60,7 @@ impl Default for UserSettingsData {
             global_speed_limit_mb: 0,
             max_active_tasks: 5,
             default_connections: 4,
+            organization_mode: OrganizationMode::None,
             column_widths: ColumnWidthsData::default(),
         }
     }
@@ -152,6 +156,46 @@ pub fn resolve_destination_file_path(
     } else {
         trimmed.to_string()
     }
+}
+
+fn normalized_dir_string(raw: &str) -> String {
+    let joined: String = Path::new(raw.trim())
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    #[cfg(windows)]
+    {
+        joined.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        joined
+    }
+}
+
+/// Resolves the UI's Add Download destination input for daemon submission.
+/// Returns `None` when using the default download directory so the daemon resolves
+/// organization rules after probing the final filename and MIME type.
+pub fn resolve_submission_destination(
+    raw_dest: &str,
+    default_download_dir: &str,
+    explicit_filename: Option<&str>,
+) -> Option<String> {
+    let trimmed = raw_dest.trim();
+    if trimmed.is_empty()
+        || (!default_download_dir.trim().is_empty()
+            && normalized_dir_string(trimmed) == normalized_dir_string(default_download_dir))
+    {
+        return None;
+    }
+
+    if let Some(name) = explicit_filename.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(resolve_destination_file_path(trimmed, name, true));
+    }
+
+    Some(trimmed.to_string())
 }
 
 /// Opens a native OS folder selection dialog and returns the chosen path if confirmed.

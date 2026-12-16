@@ -12,6 +12,7 @@ export struct UserSettingsData {
     global_speed_limit_mb: int,
     max_active_tasks: int,
     default_connections: int,
+    organization_mode: int, // 0: None, 1: By Date, 2: By Category, 3: By Extension
 }
 
 component SettingsButton inherits Rectangle {
@@ -403,6 +404,61 @@ component StepperControl inherits HorizontalLayout {
     }
 }
 
+component OrganizationOptionCard inherits Rectangle {
+    in property <string> title;
+    in property <string> hint;
+    in property <bool> is-selected: false;
+    callback clicked();
+
+    horizontal-stretch: 1.0;
+    height: 54px;
+    border-radius: 7px;
+    background: root.is-selected ? DesignTokens.surface-selected :
+                (touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card);
+    border-width: focus.has-focus ? 2px : (root.is-selected ? 2px : 1px);
+    border-color: focus.has-focus ? DesignTokens.border-focus :
+                  (root.is-selected ? DesignTokens.primary-blue : DesignTokens.border-control);
+
+    focus := FocusScope {
+        accessible-role: button;
+        accessible-label: "Download Organization: " + root.title;
+        accessible-checked: root.is-selected;
+        accessible-action-default => { root.clicked(); }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+        }
+    }
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 2px;
+        alignment: center;
+
+        Text {
+            text: root.title;
+            font-size: 11px;
+            font-weight: root.is-selected ? 700 : 600;
+            color: root.is-selected ? DesignTokens.primary-blue : DesignTokens.text-primary;
+            horizontal-alignment: center;
+        }
+
+        Text {
+            text: root.hint;
+            font-size: 9.5px;
+            font-family: DesignTokens.font-mono;
+            color: DesignTokens.text-muted;
+            horizontal-alignment: center;
+        }
+    }
+}
+
 export component PreferencesModal inherits Rectangle {
     in-out property <UserSettingsData> settings: {
         theme_mode: 1,
@@ -415,6 +471,7 @@ export component PreferencesModal inherits Rectangle {
         global_speed_limit_mb: 0,
         max_active_tasks: 5,
         default_connections: 4,
+        organization_mode: 0,
     };
 
     in-out property <int> active_pane: 0; // 0: General, 1: Engine, 2: Network, 3: Security
@@ -813,6 +870,59 @@ export component PreferencesModal inherits Rectangle {
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 6px;
+
+                            Text {
+                                text: "Download Organization";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: DesignTokens.text-secondary;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                OrganizationOptionCard {
+                                    title: "None";
+                                    hint: "/file.ext";
+                                    is-selected: root.settings.organization_mode == 0;
+                                    clicked => { root.settings.organization_mode = 0; }
+                                }
+
+                                OrganizationOptionCard {
+                                    title: "By Date";
+                                    hint: "/YYYY-MM-DD/";
+                                    is-selected: root.settings.organization_mode == 1;
+                                    clicked => { root.settings.organization_mode = 1; }
+                                }
+
+                                OrganizationOptionCard {
+                                    title: "By Category";
+                                    hint: "/Videos/";
+                                    is-selected: root.settings.organization_mode == 2;
+                                    clicked => { root.settings.organization_mode = 2; }
+                                }
+
+                                OrganizationOptionCard {
+                                    title: "By Extension";
+                                    hint: "/mp4/";
+                                    is-selected: root.settings.organization_mode == 3;
+                                    clicked => { root.settings.organization_mode = 3; }
+                                }
+                            }
+
+                            Text {
+                                text: root.settings.organization_mode == 1 ? "Creates YYYY-MM-DD subfolders inside your default download directory" :
+                                      root.settings.organization_mode == 2 ? "Sorts into Videos, Music, Documents, Images, Archives, Programs, and Others" :
+                                      root.settings.organization_mode == 3 ? "Sorts into lowercase extension folders (mp4, mp3, pdf, zip, ...)" :
+                                      "Saves directly inside your default download directory";
+                                font-size: 11px;
+                                color: DesignTokens.text-muted;
                             }
                         }
 

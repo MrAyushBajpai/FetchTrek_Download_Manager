@@ -2,12 +2,13 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use fetchtrek_ipc::{IpcResponse, SegmentProgress, TaskProgress, TaskSummary, TelemetrySnapshot};
-use fetchtrek_types::TaskState;
+use fetchtrek_types::{OrganizationMode, TaskState};
 use fetchtrek_ui::clipboard::{
     inspect_clipboard_for_url, read_clipboard_text, write_clipboard_text,
 };
 use fetchtrek_ui::config::{
-    parse_urls_from_text, resolve_destination_file_path, ColumnWidthsData, UserSettingsData,
+    parse_urls_from_text, resolve_destination_file_path, resolve_submission_destination,
+    ColumnWidthsData, UserSettingsData,
 };
 use fetchtrek_ui::ipc_bridge::{detect_missing_active_tasks, should_refresh_on_response};
 use fetchtrek_ui::store::{
@@ -557,6 +558,7 @@ fn test_user_settings_deserializes_legacy_without_reduce_motion() {
         serde_json::from_str(legacy_json).expect("legacy settings json must parse cleanly");
     assert_eq!(parsed.theme_mode, 1);
     assert!(!parsed.reduce_motion);
+    assert_eq!(parsed.organization_mode, OrganizationMode::None);
     assert_eq!(parsed.column_widths, ColumnWidthsData::default());
     assert!(!should_refresh_on_response(
         &IpcResponse::SpeedLimitUpdated {
@@ -858,4 +860,62 @@ fn test_visible_row_index_map_updates_across_filter_remove_and_telemetry() {
     assert_eq!(store.find_row_index_in_model(1), None);
     assert_eq!(store.find_row_index_in_model(4), Some(0));
     assert_eq!(model.row_data(0).unwrap().id.as_str(), "4");
+}
+
+#[test]
+fn test_organization_settings_serialization_and_ui_submission_consistency() {
+    let default_dir = if cfg!(windows) {
+        r"C:\Users\tester\Downloads"
+    } else {
+        "/home/tester/Downloads"
+    };
+
+    // Default directory (including trailing slash / case mismatch on Windows) delegates to daemon (`None`)
+    assert_eq!(
+        resolve_submission_destination(default_dir, default_dir, None),
+        None
+    );
+    let with_slash = format!("{default_dir}/");
+    assert_eq!(
+        resolve_submission_destination(&with_slash, default_dir, Some("custom.mp4")),
+        None
+    );
+    assert_eq!(resolve_submission_destination("", default_dir, None), None);
+
+    // Explicit per-download custom directory/file overrides organization
+    let custom_dir = std::env::temp_dir().join("fetchtrek_custom_dest_test");
+    let custom_dir_str = custom_dir.to_string_lossy().to_string();
+    assert_eq!(
+        resolve_submission_destination(&custom_dir_str, default_dir, None),
+        Some(custom_dir_str.clone())
+    );
+    assert_eq!(
+        resolve_submission_destination(&custom_dir_str, default_dir, Some("renamed.zip")),
+        Some(custom_dir.join("renamed.zip").to_string_lossy().to_string())
+    );
+
+    // Round-trip all OrganizationMode values in UserSettingsData JSON and Slint struct
+    let window = create_test_window();
+    for mode in [
+        OrganizationMode::None,
+        OrganizationMode::ByDate,
+        OrganizationMode::ByCategory,
+        OrganizationMode::ByExtension,
+    ] {
+        let settings = UserSettingsData {
+            organization_mode: mode,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&settings).expect("serialize settings");
+        let restored: UserSettingsData = serde_json::from_str(&json).expect("deserialize settings");
+        assert_eq!(restored.organization_mode, mode);
+
+        let mut slint_settings = window.get_settings_data();
+        slint_settings.organization_mode = mode.as_i32();
+        window.set_settings_data(slint_settings);
+        assert_eq!(
+            OrganizationMode::from_i32(window.get_settings_data().organization_mode),
+            mode
+        );
+    }
 }

@@ -1,4 +1,4 @@
-use fetchtrek_types::TaskState;
+use fetchtrek_types::{OrganizationMode, TaskState};
 use serde::{Deserialize, Serialize};
 
 use crate::error::IpcError;
@@ -94,6 +94,8 @@ pub enum IpcRequest {
         global_speed_limit_bps: u64,
         #[serde(default)]
         default_download_dir: Option<String>,
+        #[serde(default)]
+        organization_mode: OrganizationMode,
     },
     Shutdown,
 }

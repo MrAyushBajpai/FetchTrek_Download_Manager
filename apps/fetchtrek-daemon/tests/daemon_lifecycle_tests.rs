@@ -520,11 +520,16 @@ async fn test_daemon_ipc_update_config_wires_runtime_settings() {
             sparse_preallocation: false,
             global_speed_limit_bps: 3 * 1024 * 1024,
             default_download_dir: Some(temp_dir.path.join("custom_dl").to_string_lossy().into()),
+            organization_mode: fetchtrek_types::OrganizationMode::ByCategory,
         },
         21,
     )
     .await;
     assert_eq!(resp, IpcResponse::ConfigUpdated);
+    assert_eq!(
+        engine.controller.get_organization_config().mode,
+        fetchtrek_types::OrganizationMode::ByCategory
+    );
     assert_eq!(
         engine.controller.get_default_download_dir(),
         temp_dir.path.join("custom_dl")

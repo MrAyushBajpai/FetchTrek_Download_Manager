@@ -13,5 +13,7 @@ pub mod state;
 pub use error::{
     ErrorClassification, FetchTrekError, IpcError, MediaError, NetworkError, StorageError,
 };
-pub use primitives::{ByteRange, Protocol, SegmentStatus, TaskId};
+pub use primitives::{
+    ByteRange, OrganizationConfig, OrganizationMode, Protocol, SegmentStatus, TaskId,
+};
 pub use state::{transition, InvalidTransitionError, TaskEvent, TaskState};

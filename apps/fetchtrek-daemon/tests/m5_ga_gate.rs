@@ -348,6 +348,7 @@ async fn test_milestone_m5_general_availability_exit_gate() {
         max_active_tasks: 8,
         global_bandwidth_limit_bps: None,
         slab_pool_size_mb: 16,
+        organization: Default::default(),
     };
 
     // Cold initialization performs one-time SQLite DDL + WAL creation on disk.
