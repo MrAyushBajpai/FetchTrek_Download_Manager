@@ -35,10 +35,11 @@ jobs:
         with:
           node-version: 20
 
-      - name: Run Chromium Extension Test Suite
+      - name: Run Browser Extension Test Suites
         shell: bash
         run: |
           node --test extensions/chromium/tests/*.test.js
+          node --test extensions/firefox/tests/*.test.js
 
       - name: Install Linux Dependencies (Ubuntu)
         if: runner.os == 'Linux'

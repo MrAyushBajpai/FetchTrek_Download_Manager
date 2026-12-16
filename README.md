@@ -29,7 +29,8 @@ crates/
   fetchtrek-ipc        Framed binary/JSON IPC over named pipes and Unix sockets
   fetchtrek-types      Shared domain states, byte ranges, and error types
 extensions/
-  chromium             Manifest V3 download grabber and media sniffer
+  chromium             Chromium MV3 download grabber and media sniffer
+  firefox              Firefox MV3 event-page extension with on-demand media grabber
 ```
 
 ## Prerequisites & Building
@@ -113,14 +114,15 @@ fetchtrek-cli cancel <TASK_ID> --delete-file
 
 Pass `--endpoint <PATH>` before any subcommand to target a custom pipe or socket.
 
-## Chromium Extension Setup
+## Browser Extension Setup
 
 1. Build the release binaries (`cargo build --release`) so `fetchtrek-host` sits next to `fetchtrek-daemon` in `target/release/`.
-2. Open `chrome://extensions/` (or your Chromium browser's extension page), enable **Developer mode**, click **Load unpacked**, and select `extensions/chromium`.
-3. Copy the generated extension ID.
+2. **Chromium**: Open `chrome://extensions/`, enable **Developer mode**, click **Load unpacked**, select `extensions/chromium`, and copy the generated extension ID.
+3. **Firefox**: Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and select `extensions/firefox/manifest.json` (uses `fetchtrek@fetchtrek.org`).
 4. Register the native messaging host for your browser (`chrome`, `edge`, `brave`, `firefox`, or `all`):
    ```bash
    target/release/fetchtrek-host register --browser chrome --extension-id <EXTENSION_ID>
+   target/release/fetchtrek-host register --browser firefox
    target/release/fetchtrek-host status
    ```
 
@@ -132,6 +134,7 @@ Run the local checks matching [the CI workflow](.github/workflows/ci.yml):
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 node --test extensions/chromium/tests/*.test.js
+node --test extensions/firefox/tests/*.test.js
 cargo test --workspace
 cargo test --release -p fetchtrek-core --test m1_linerate_benchmark -- --test-threads=1
 cargo test --release -p fetchtrek-daemon --test daemon_lifecycle_tests -- --test-threads=1
