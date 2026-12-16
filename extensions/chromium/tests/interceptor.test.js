@@ -66,26 +66,31 @@ test("shouldIntercept rejects files below min_file_size_bytes", () => {
 test("shouldIntercept rejects blacklisted file extensions", () => {
   const settings = {
     ...DEFAULT_SETTINGS,
-    enabled: true,
-    blacklist_extensions: [".crx", ".xpi", ".torrent"]
+    enabled: true
   };
   const crxItem = {
     id: 7,
     url: "https://clients2.google.com/service/update2/crx",
     filename: "extension.crx"
   };
-  const torrentItem = {
+  const xpiItem = {
     id: 8,
-    url: "https://tracker.example.com/file.torrent",
-    filename: "file.torrent"
+    url: "https://addons.mozilla.org/firefox/downloads/file/addon.xpi",
+    filename: "addon.xpi"
+  };
+  const torrentItem = {
+    id: 9,
+    url: "https://example.com/distro.torrent",
+    filename: "distro.torrent"
   };
   const zipItem = {
-    id: 9,
+    id: 10,
     url: "https://example.com/package.zip",
     filename: "package.zip"
   };
   assert.equal(shouldIntercept(crxItem, settings), false);
-  assert.equal(shouldIntercept(torrentItem, settings), false);
+  assert.equal(shouldIntercept(xpiItem, settings), false);
+  assert.equal(shouldIntercept(torrentItem, settings), true);
   assert.equal(shouldIntercept(zipItem, settings), true);
 });
 
