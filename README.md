@@ -2,150 +2,152 @@
 
 [![CI](https://github.com/MrAyushBajpai/FetchTrek_Download_Manager/actions/workflows/ci.yml/badge.svg)](https://github.com/MrAyushBajpai/FetchTrek_Download_Manager/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Rust: 1.80+](https://img.shields.io/badge/Rust-1.80+-orange.svg)](https://www.rust-lang.org)
 
-FetchTrek is a high-performance, modular download acceleration manager, media stream capture engine, and BitTorrent client built in Rust. It pairs line-rate parallel transfers and dynamic bisection with a clean, zero-telemetry architecture.
+FetchTrek is a desktop download manager, media stream capture engine, and BitTorrent client written in Rust. A background daemon handles transfers, disk storage, and SQLite state while the Slint GUI, CLI, and browser extension connect over local IPC.
 
----
+## Features
 
-## Key Features
+- **Segmented HTTP/HTTPS transfers**: Splits range-capable downloads across concurrent workers with work-stealing bisection, `ETag` / `If-Range` pinning, `HEAD` to `GET` fallback (`400`/`403`/`405`/`501`), redirect filename resolution, `15s` connect / `30s` read timeouts, and exponential-backoff retries from the last committed byte cursor.
+- **Media stream capture**: Parses HLS (`.m3u8`) and MPEG-DASH (`.mpd`) manifests, decrypts AES-128-CBC segments, aligns MPEG-TS `0x47` sync packets, and assembles `.ts` or fragmented `.mp4` streams (with `ffmpeg` remux fallback when needed).
+- **BitTorrent client**: Supports `.torrent` files and `magnet:` URIs with Bencode parsing, BEP 0003 peer wire framing, HTTP and BEP 0015 UDP tracker announces, rarest-first piece selection, and SHA-1 verification.
+- **Desktop GUI (`fetchtrek-ui`)**: Built with Slint. Supports Auto, Dark (default), Light, and AMOLED Black themes, Reduce Motion mode, Explorer-style resizable table columns with double-click auto-fit, a live segment chunk map and 60-second speed chart inspector, a 4-tab Add modal (URL, Torrent, Batch URLs, URL file import), and Windows system tray integration with completion notifications.
+- **Crash recovery & local state**: Uses SQLite WAL mode with cluster-boundary cursor rewinding, `.fetchtrek_temp_<id>.part` staging files, backup-and-replace commits, lazy 16 MiB slab allocation, and lazy DPAPI credential encryption on Windows (`vault.db`).
+- **Browser integration**: Chromium Manifest V3 extension (`extensions/chromium`) intercepts downloads, sniffs media streams, captures session cookies/headers, and forwards tasks through `fetchtrek-host`.
 
-- **Multi-Connection HTTP/HTTPS Acceleration**: Dynamic range bisection, HTTP 206 `Content-Range` alignment, ETag pinning with `If-Range` validation, and zero-second positional disk merging.
-- **Media Stream Capture**: Native parsing for HLS (M3U8) and MPEG-DASH (MPD), hardware-accelerated AES-128-CBC decryption, TS sync-byte alignment, and lossless stream remuxing.
-- **BitTorrent P2P Distribution**: Bencode codec, BEP 0003 peer wire protocol, BEP 0015 binary UDP & HTTP trackers, rarest-first piece picking, and SHA-1 piece verification.
-- **Local-First & Zero Telemetry**: Absolutely zero telemetry, phone-home beacons, or external tracking. All states and credentials remain local in SQLite WAL and OS hardware vaults.
-- **Out-of-Process Native Architecture**: Headless daemon service (`fetchtrek-daemon`), lightweight CLI client (`fetchtrek-cli`), GPU-accelerated Slint desktop GUI (`fetchtrek-ui`), and Chromium Native Messaging bridge (`fetchtrek-host`).
-- **Resilient Crash Recovery**: Atomic WAL transactions, transactional staging files (`.fetchtrek_temp_*`), on-disk size inspection, and automated cursor rewinding.
+## Workspace Layout
 
----
-
-## Architecture Overview
-
-```
-+─────────────────────────────────────────────────────────────+
-|                     FETCHTREK WORKSPACE                     |
-+─────────────────────────────────────────────────────────────+
-  apps/
-    fetchtrek-daemon  : Headless background daemon orchestrator
-    fetchtrek-ui      : Slint desktop workstation GUI
-    fetchtrek-cli     : Command-line interface client
-    fetchtrek-host    : Native Messaging host for browser extension
-  crates/
-    fetchtrek-core    : Download coordinator & dynamic scheduler
-    fetchtrek-protocols: HTTP, HLS/DASH media, and BitTorrent protocols
-    fetchtrek-storage : Positional sparse disk I/O & slab memory pool
-    fetchtrek-persistence: SQLite WAL engine and transaction repository
-    fetchtrek-ipc     : Fast binary/JSON IPC message frames & transports
-    fetchtrek-types   : Canonical domain types, states, and errors
-  extensions/
-    chromium          : Manifest V3 download grabber & media sniffer
+```text
+apps/
+  fetchtrek-daemon     Background download & IPC service
+  fetchtrek-ui         Slint desktop interface (auto-starts daemon)
+  fetchtrek-cli        Command-line client
+  fetchtrek-host       Native Messaging bridge for browsers (auto-starts daemon)
+crates/
+  fetchtrek-core       Segmented scheduler, transfer coordinator, rate limiter
+  fetchtrek-protocols  HTTP, HLS/DASH, muxer, and BitTorrent implementations
+  fetchtrek-storage    Sparse file allocation, positional I/O, lazy 16 MiB slab pool
+  fetchtrek-persistence SQLite WAL schema, repository, crash recovery, vault
+  fetchtrek-ipc        Framed binary/JSON IPC over named pipes and Unix sockets
+  fetchtrek-types      Shared domain states, byte ranges, and error types
+extensions/
+  chromium             Manifest V3 download grabber and media sniffer
 ```
 
----
+## Prerequisites & Building
 
-## System Requirements
+[rust-toolchain.toml](rust-toolchain.toml) targets stable Rust with `rustfmt` and `clippy`. Note that [.cargo/config.toml](.cargo/config.toml) sets `rustflags = ["-Dwarnings"]`, so warnings fail builds.
 
-- **Supported Operating Systems**:
-  - Windows 10 / 11 / Server 2019+ (x86_64) - *Tier 1 Certified*
-  - Linux: Ubuntu 22.04+, Debian, Fedora, Arch (x86_64) - *Tier 2*
-  - macOS: Monterey 12+ (aarch64 / x86_64) - *Tier 2*
-- **Memory**: 128 MB RAM minimum.
-- **Storage**: 50 MB free disk space.
-- **Toolchain (for building from source)**: Rust 1.80+ (stable), Cargo.
+- **Windows 10/11 / Server 2019+ (`x86_64`)**: Stable Rust toolchain, plus Node.js 20+ if running extension tests.
+- **Ubuntu / Debian (`x86_64`)**: Install Slint and SecretService development libraries before building:
+  ```bash
+  sudo apt-get update
+  sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libx11-dev \
+    libxcursor-dev libxext-dev libxft-dev libxi-dev libxinerama-dev \
+    libxrandr-dev libxrender-dev libsecret-1-dev libxkbcommon-dev \
+    libxkbcommon-x11-dev xvfb
+  ```
+- **Optional runtime tool**: `ffmpeg` on `PATH` for dual-stream HLS/DASH remuxing fallback.
 
-For detailed platform compatibility, consult [docs/PLATFORMS.md](docs/PLATFORMS.md).
-
----
-
-## Building from Source
-
-Ensure the latest stable Rust toolchain is installed:
+Build all binaries and run the checks:
 
 ```bash
-# Clone the repository
 git clone https://github.com/MrAyushBajpai/FetchTrek_Download_Manager.git
 cd FetchTrek_Download_Manager
 
-# Build all workspace crates in release mode
 cargo build --release
-
-# Run the complete test suite
-cargo test --workspace
 ```
 
-The compiled binaries will be available in `target/release/`:
-- `fetchtrek-daemon`
-- `fetchtrek-ui`
-- `fetchtrek-cli`
-- `fetchtrek-host`
+Compiled binaries are placed in `target/release/`: `fetchtrek-daemon`, `fetchtrek-ui`, `fetchtrek-cli`, and `fetchtrek-host`.
 
----
+## Running & Usage
 
-## Quick Start & Usage
+### Desktop UI
 
-### 1. Launching the Background Daemon
-The daemon runs as a local service listening on a secure, restricted IPC endpoint:
-
-```bash
-# Windows (starts named pipe: \\.\pipe\fetchtrek-daemon)
-target/release/fetchtrek-daemon
-
-# Custom database or download directory
-target/release/fetchtrek-daemon --db-path ./data.db --download-dir ./downloads
-```
-
-### 2. Desktop User Interface
-Launch the graphical workstation:
+Start `fetchtrek-ui` directly. It spawns `fetchtrek-daemon` automatically when no daemon is listening on the local IPC endpoint, and opens or focuses the single-instance window on Windows:
 
 ```bash
 target/release/fetchtrek-ui
 
-# Launch with sample visualization data (demo mode)
+# Preview the UI with sample mock tasks instead of live downloads
 target/release/fetchtrek-ui --demo
 ```
 
-### 3. Command Line Interface (CLI)
+UI keyboard shortcuts: `Ctrl+N` (Add download), `Ctrl+F` (Search), `Ctrl+,` (Settings), `Up`/`Down` (Move row focus), `Esc` (Close dialog or clear search).
+
+Settings are stored in `%APPDATA%\FetchTrek\settings.json` on Windows and `~/.config/fetchtrek/settings.json` on Linux/macOS.
+
+### Background Daemon
+
+You can also start `fetchtrek-daemon` directly before using the CLI:
 
 ```bash
-# Add an HTTP download with 8 parallel connections
-fetchtrek-cli add https://releases.ubuntu.com/24.04/ubuntu-24.04-desktop-amd64.iso --connections 8
+target/release/fetchtrek-daemon
+```
 
-# Add a BitTorrent download from a magnet link or .torrent file
+Default IPC endpoints:
+- Windows: `\\.\pipe\fetchtrek_ipc_<USERNAME>`
+- Linux/macOS: `$XDG_RUNTIME_DIR/fetchtrek/ipc.sock` (or `/tmp/fetchtrek-<uid>/ipc.sock` if `XDG_RUNTIME_DIR` is unset)
+
+### CLI (`fetchtrek-cli`)
+
+`fetchtrek-cli` connects to a running daemon (start `fetchtrek-daemon` or `fetchtrek-ui` first):
+
+```bash
+# Test daemon connectivity
+fetchtrek-cli ping
+
+# Queue an HTTP/HTTPS download with 8 connections
+fetchtrek-cli add https://example.com/archive.iso --connections 8
+
+# Queue a download with an explicit path or filename
+fetchtrek-cli add https://example.com/archive.iso --dest ./downloads --name custom.iso
+
+# Queue a torrent file or magnet link
 fetchtrek-cli add "magnet:?xt=urn:btih:..."
 
-# List active downloads and real-time speeds
+# List, inspect, watch, pause, resume, or cancel tasks
 fetchtrek-cli list
-
-# Pause, resume, or cancel a task
+fetchtrek-cli list --status active
+fetchtrek-cli status <TASK_ID>
+fetchtrek-cli monitor
 fetchtrek-cli pause <TASK_ID>
 fetchtrek-cli resume <TASK_ID>
 fetchtrek-cli cancel <TASK_ID> --delete-file
 ```
 
----
+Pass `--endpoint <PATH>` before any subcommand to target a custom pipe or socket.
 
-## Browser Extension Setup (Chromium)
+## Chromium Extension Setup
 
-The FetchTrek Chromium extension captures downloads directly from Google Chrome, Brave, Edge, and other Chromium-based browsers:
+1. Build the release binaries (`cargo build --release`) so `fetchtrek-host` sits next to `fetchtrek-daemon` in `target/release/`.
+2. Open `chrome://extensions/` (or your Chromium browser's extension page), enable **Developer mode**, click **Load unpacked**, and select `extensions/chromium`.
+3. Copy the generated extension ID.
+4. Register the native messaging host for your browser (`chrome`, `edge`, `brave`, `firefox`, or `all`):
+   ```bash
+   target/release/fetchtrek-host register --browser chrome --extension-id <EXTENSION_ID>
+   target/release/fetchtrek-host status
+   ```
 
-1. Open `chrome://extensions/` and enable **Developer mode**.
-2. Click **Load unpacked** and select the `extensions/chromium` directory.
-3. Note the generated Extension ID.
-4. Register the Native Messaging Host manifest for your OS:
-   - On Windows: Run `fetchtrek-host --register <EXTENSION_ID>` or write the manifest to `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.fetchtrek.host`.
-   - On Linux/macOS: Link the JSON manifest into `~/.config/google-chrome/NativeMessagingHosts/com.fetchtrek.host.json`.
+## Verification & Tests
 
----
+Run the local checks matching [the CI workflow](.github/workflows/ci.yml):
 
-## Security & Privacy Documentation
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+node --test extensions/chromium/tests/*.test.js
+cargo test --workspace
+cargo test --release -p fetchtrek-core --test m1_linerate_benchmark -- --test-threads=1
+cargo test --release -p fetchtrek-daemon --test daemon_lifecycle_tests -- --test-threads=1
+cargo test --release -p fetchtrek-core -p fetchtrek-storage -p fetchtrek-persistence -p fetchtrek-protocols
+```
 
-- **Zero-Telemetry Policy**: [docs/PRIVACY.md](docs/PRIVACY.md)
-- **Threat Model & Boundaries**: [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)
-- **Supported Platforms & Tiers**: [docs/PLATFORMS.md](docs/PLATFORMS.md)
-- **Third-Party Open Source Notices**: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+On headless Linux systems, wrap `fetchtrek-ui` tests in `xvfb-run --auto-servernum`.
 
----
+## Documentation & License
 
-## License
-
-FetchTrek is released under the [MIT License](LICENSE).
+- [Supported Platforms](docs/PLATFORMS.md)
+- [Privacy Policy](docs/PRIVACY.md)
+- [Threat Model](docs/THREAT_MODEL.md)
+- [Third-Party Notices](THIRD_PARTY_NOTICES.md)
+- Licensed under the [MIT License](LICENSE).
