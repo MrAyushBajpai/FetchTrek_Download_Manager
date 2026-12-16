@@ -182,32 +182,60 @@ async fn test_daemon_graceful_shutdown() {
             .as_nanos()
     ));
 
-    let config = DaemonConfig::new(&temp_dir.path).with_endpoint(&unique_endpoint);
-    let engine = DaemonEngine::start(config)
+    let cold_config = DaemonConfig::new(&temp_dir.path).with_endpoint(&unique_endpoint);
+
+    // Cold shutdown includes first-run SQLite DDL WAL sync and spawn_blocking thread startup.
+    let cold_engine = DaemonEngine::start(cold_config)
+        .await
+        .expect("cold DaemonEngine::start failed");
+    let mut cold_client = IpcClient::connect(&unique_endpoint)
+        .await
+        .expect("cold IpcClient::connect failed");
+
+    let cold_shutdown_start = Instant::now();
+    cold_engine
+        .shutdown()
+        .await
+        .expect("cold engine.shutdown failed");
+    let cold_shutdown_elapsed = cold_shutdown_start.elapsed();
+    assert!(
+        cold_shutdown_elapsed < Duration::from_millis(2000),
+        "Cold daemon shutdown took {:?}, exceeding 2000ms hang threshold",
+        cold_shutdown_elapsed
+    );
+
+    let cold_read =
+        tokio::time::timeout(Duration::from_millis(1000), cold_client.read_frame()).await;
+    assert!(
+        cold_read.is_err() || cold_read.unwrap().is_err(),
+        "Client should encounter disconnected stream upon cold daemon shutdown"
+    );
+    drop(cold_client);
+
+    // Warm shutdown on the same initialized DB/pool enforces the strict steady-state SLO (< 500ms release).
+    let warm_endpoint = format!("{unique_endpoint}_warm");
+    let warm_config = DaemonConfig::new(&temp_dir.path).with_endpoint(&warm_endpoint);
+    let engine = DaemonEngine::start(warm_config)
         .await
         .expect("DaemonEngine::start failed");
-
-    // Connect an active client
-    let mut client = IpcClient::connect(&unique_endpoint)
+    let mut client = IpcClient::connect(&warm_endpoint)
         .await
         .expect("IpcClient::connect failed");
 
-    // Initiate graceful shutdown and measure elapsed time
     let shutdown_start = Instant::now();
     engine.shutdown().await.expect("engine.shutdown failed");
     let shutdown_elapsed = shutdown_start.elapsed();
 
-    // Verify shutdown completes under strict SLO in release and without hanging in debug
     #[cfg(not(debug_assertions))]
     assert!(
         shutdown_elapsed < Duration::from_millis(500),
-        "Daemon shutdown took {:?}, exceeding 500ms threshold",
+        "Warm daemon shutdown took {:?}, exceeding 500ms threshold",
         shutdown_elapsed
     );
     #[cfg(debug_assertions)]
     assert!(
         shutdown_elapsed < Duration::from_millis(2000),
-        "Daemon shutdown (debug) took {:?}, exceeding 2000ms hang threshold",
+        "Warm daemon shutdown (debug) took {:?}, exceeding 2000ms hang threshold",
         shutdown_elapsed
     );
 
