@@ -65,14 +65,42 @@ jobs:
 
       - name: Run Workspace Tests (Linux)
         if: runner.os == 'Linux'
-        run: xvfb-run --auto-servernum cargo test --workspace
+        shell: bash
+        run: |
+          other_daemon_tests=""
+          for f in apps/fetchtrek-daemon/tests/*.rs; do
+            name=$(basename "$f" .rs)
+            [ "$name" = "daemon_lifecycle_tests" ] || other_daemon_tests="$other_daemon_tests --test $name"
+          done
+          xvfb-run --auto-servernum cargo test --workspace --exclude fetchtrek-daemon
+          cargo test -p fetchtrek-daemon --test daemon_lifecycle_tests -- --test-threads=1
+          cargo test -p fetchtrek-daemon --lib --bins $other_daemon_tests
+          cargo test -p fetchtrek-daemon --doc
 
       - name: Run Workspace Tests (Windows)
         if: runner.os == 'Windows'
-        run: cargo test --workspace
+        shell: bash
+        run: |
+          other_daemon_tests=""
+          for f in apps/fetchtrek-daemon/tests/*.rs; do
+            name=$(basename "$f" .rs)
+            [ "$name" = "daemon_lifecycle_tests" ] || other_daemon_tests="$other_daemon_tests --test $name"
+          done
+          cargo test --workspace --exclude fetchtrek-daemon
+          cargo test -p fetchtrek-daemon --test daemon_lifecycle_tests -- --test-threads=1
+          cargo test -p fetchtrek-daemon --lib --bins $other_daemon_tests
+          cargo test -p fetchtrek-daemon --doc
 
       - name: Run Performance & Release Suite
         shell: bash
         run: |
+          other_daemon_tests=""
+          for f in apps/fetchtrek-daemon/tests/*.rs; do
+            name=$(basename "$f" .rs)
+            [ "$name" = "daemon_lifecycle_tests" ] || other_daemon_tests="$other_daemon_tests --test $name"
+          done
           cargo test --release -p fetchtrek-core --test m1_linerate_benchmark -- --test-threads=1
-          cargo test --release -p fetchtrek-core -p fetchtrek-storage -p fetchtrek-persistence -p fetchtrek-protocols -p fetchtrek-daemon -- --skip test_m1_
+          cargo test --release -p fetchtrek-daemon --test daemon_lifecycle_tests -- --test-threads=1
+          cargo test --release -p fetchtrek-core -p fetchtrek-storage -p fetchtrek-persistence -p fetchtrek-protocols -- --skip test_m1_
+          cargo test --release -p fetchtrek-daemon --lib --bins $other_daemon_tests
+          cargo test --release -p fetchtrek-daemon --doc
