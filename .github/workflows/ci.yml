@@ -72,4 +72,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Run Performance & Release Suite
-        run: cargo test --release -p fetchtrek-core -p fetchtrek-storage -p fetchtrek-persistence -p fetchtrek-protocols -p fetchtrek-daemon
+        shell: bash
+        run: |
+          cargo test --release -p fetchtrek-core --test m1_linerate_benchmark -- --test-threads=1
+          cargo test --release -p fetchtrek-core -p fetchtrek-storage -p fetchtrek-persistence -p fetchtrek-protocols -p fetchtrek-daemon -- --skip test_m1_

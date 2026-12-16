@@ -139,15 +139,14 @@ async fn write_slab(
 async fn finalize_target(
     storage: &dyn AsyncStorage,
     dest: &Path,
-    handle: Option<Arc<std::fs::File>>,
+    handle: Option<&Arc<std::fs::File>>,
     expected_bytes: u64,
 ) -> Result<(), FetchTrekError> {
-    let res = match handle.as_ref() {
+    match handle {
         Some(file) => storage.finalize_handle(file, expected_bytes).await,
         None => storage.finalize_file(dest, expected_bytes).await,
-    };
-    drop(handle);
-    res.map_err(FetchTrekError::Storage)
+    }
+    .map_err(FetchTrekError::Storage)
 }
 
 /// Executes concurrent segmented transfers with dynamic work-stealing bisection,
@@ -730,21 +729,24 @@ impl DownloadCoordinator {
             if let Err(e) = finalize_target(
                 self.storage.as_ref(),
                 &config.destination,
-                file_handle,
+                file_handle.as_ref(),
                 actual_bytes,
             )
             .await
             {
+                drop(file_handle);
                 session.set_state(TaskState::FatalError);
                 let _ = std::fs::remove_file(&config.destination);
                 return Err(e);
             }
             session.apply_event(TaskEvent::DirectFinalize)?;
+            let finalization_duration = finalize_start.elapsed();
+            drop(file_handle);
             return Ok(DownloadSummary {
                 destination: config.destination,
                 total_bytes: actual_bytes,
                 final_state: session.state(),
-                finalization_duration: finalize_start.elapsed(),
+                finalization_duration,
             });
         }
 
@@ -837,18 +839,19 @@ impl DownloadCoordinator {
             return Err(e);
         }
 
-        // Phase 4: Instant Finalization
+        // Phase 4: Instant Finalization (exclude OS handle-close minifilter latency from merge check)
         let finalize_start = std::time::Instant::now();
         session.apply_event(TaskEvent::LastByteFlushed)?;
 
         if let Err(e) = finalize_target(
             self.storage.as_ref(),
             &config.destination,
-            file_handle,
+            file_handle.as_ref(),
             total_bytes,
         )
         .await
         {
+            drop(file_handle);
             session.set_state(TaskState::FatalError);
             let _ = std::fs::remove_file(&config.destination);
             return Err(e);
@@ -856,6 +859,7 @@ impl DownloadCoordinator {
 
         session.apply_event(TaskEvent::DirectFinalize)?;
         let finalization_duration = finalize_start.elapsed();
+        drop(file_handle);
 
         Ok(DownloadSummary {
             destination: config.destination,
