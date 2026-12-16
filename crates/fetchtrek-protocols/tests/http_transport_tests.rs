@@ -1,7 +1,9 @@
+use std::time::Duration;
+
 use fetchtrek_core::{NetworkTransport, SessionContext};
 use fetchtrek_protocols::HttpTransport;
 use fetchtrek_types::{ByteRange, NetworkError};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -179,4 +181,109 @@ async fn test_probe_fallback_on_405() {
     assert!(transport.is_client_initialized());
     assert_eq!(probe.total_bytes, Some(2048));
     assert!(probe.supports_ranges);
+}
+
+#[tokio::test]
+async fn test_probe_403_head_fallback_redirect_filename_and_weak_etag() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock server");
+    let addr = listener.local_addr().expect("local addr");
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                Ok((mut socket, _)) = listener.accept() => {
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = match socket.read(&mut buf).await {
+                            Ok(n) if n > 0 => n,
+                            _ => return,
+                        };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        let mut parts = first_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+
+                        let response = match (method, path) {
+                            ("HEAD", "/signed-download") => {
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                            }
+                            ("GET", "/signed-download") => {
+                                b"HTTP/1.1 302 Found\r\nLocation: /cdn/installer-v2.iso\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                            }
+                            ("GET", "/cdn/installer-v2.iso") => {
+                                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/4096\r\nContent-Length: 1\r\nETag: W/\"weak-v1\"\r\nConnection: close\r\n\r\nA".to_vec()
+                            }
+                            ("GET", "/weak-mismatch") => {
+                                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/4096\r\nContent-Length: 10\r\nETag: W/\"weak-v2\"\r\nConnection: close\r\n\r\n0123456789".to_vec()
+                            }
+                            ("GET", "/stalled") => {
+                                tokio::time::sleep(Duration::from_millis(350)).await;
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                            }
+                            _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                        };
+                        let _ = socket.write_all(&response).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+
+    let base_url = format!("http://{}", addr);
+    let transport = HttpTransport::new();
+    let probe = transport
+        .probe(
+            &format!("{base_url}/signed-download"),
+            &SessionContext::new(),
+        )
+        .await
+        .expect("probe must fall back from 403 HEAD and follow redirect");
+
+    assert_eq!(probe.total_bytes, Some(4096));
+    assert!(probe.supports_ranges);
+    assert_eq!(
+        probe.suggested_filename.as_deref(),
+        Some("installer-v2.iso"),
+        "fallback filename must come from final redirected URL"
+    );
+    assert_eq!(
+        probe.etag, None,
+        "weak ETags must not be pinned to strong If-Range preconditions"
+    );
+
+    // Explicitly comparing a weak ETag on 206 still preserves full W/"..." quotes accurately
+    let weak_ctx = SessionContext::new().with_etag("W/\"weak-v1\"");
+    let weak_err = transport
+        .open_range_stream(
+            &format!("{base_url}/weak-mismatch"),
+            ByteRange::new(0, 9),
+            &weak_ctx,
+        )
+        .await
+        .expect_err("mismatched weak ETag on 206 must still error");
+    assert_eq!(weak_err, NetworkError::ETagMismatch);
+
+    // Timeout configuration maps stalled responses to recoverable SocketTimeout
+    let client = reqwest::Client::builder()
+        .read_timeout(Duration::from_millis(80))
+        .build()
+        .expect("build timeout test client");
+    let fast_timeout_transport = HttpTransport::with_client(client);
+    let timeout_err = fast_timeout_transport
+        .open_range_stream(
+            &format!("{base_url}/stalled"),
+            ByteRange::new(0, 9),
+            &SessionContext::new(),
+        )
+        .await
+        .expect_err("stalled server must hit read timeout");
+    assert_eq!(timeout_err, NetworkError::SocketTimeout);
+
+    let _ = shutdown_tx.send(());
 }

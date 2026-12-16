@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use fetchtrek_storage::{AsyncStorage, LeasedSlab, SlabPool, SLAB_SIZE};
 use fetchtrek_types::{
@@ -188,6 +189,21 @@ pub async fn execute_segmented_transfer(
     .await
 }
 
+const MAX_CONSECUTIVE_RETRIES: u32 = 3;
+const MAX_TOTAL_CURSOR_RETRIES: u32 = 16;
+const RETRY_BASE_DELAY: Duration = Duration::from_millis(75);
+
+fn retry_backoff_delay(attempt: u32) -> Duration {
+    RETRY_BASE_DELAY * (1u32 << attempt.saturating_sub(1).min(4))
+}
+
+async fn sleep_or_cancel(delay: Duration, cancel_rx: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        _ = cancel_rx.changed() => *cancel_rx.borrow(),
+        _ = tokio::time::sleep(delay) => *cancel_rx.borrow(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_segmented_transfer_with_handle(
     transport: Arc<dyn NetworkTransport>,
@@ -236,6 +252,8 @@ async fn execute_segmented_transfer_with_handle(
             let _guard = ConnectionGuard(active_connections);
 
             let mut current_cursor = initial_cursor;
+            let mut consecutive_retries: u32 = 0;
+            let mut total_retries: u32 = 0;
 
             loop {
                 if *cancel_rx_worker.borrow() {
@@ -245,7 +263,11 @@ async fn execute_segmented_transfer_with_handle(
                 let cursor: Arc<AtomicSegmentCursor> = match current_cursor.take() {
                     Some(c) => c,
                     None => match scheduler.steal_work_cursor(min_split_size) {
-                        Some((_, stolen_cursor)) => stolen_cursor,
+                        Some((_, stolen_cursor)) => {
+                            consecutive_retries = 0;
+                            total_retries = 0;
+                            stolen_cursor
+                        }
                         None => break,
                     },
                 };
@@ -253,17 +275,51 @@ async fn execute_segmented_transfer_with_handle(
                 let start_offset = cursor.current_cursor.load(Ordering::Acquire);
                 let limit_offset = cursor.limit_byte.load(Ordering::Acquire);
                 if start_offset > limit_offset {
+                    consecutive_retries = 0;
+                    total_retries = 0;
                     continue;
                 }
 
                 let stream_range = ByteRange::new(start_offset, limit_offset);
-                let mut stream = transport
-                    .open_range_stream(&url, stream_range, &context)
-                    .await
-                    .map_err(FetchTrekError::Network)?;
+                let open_res = tokio::select! {
+                    _ = cancel_rx_worker.changed() => {
+                        if *cancel_rx_worker.borrow() {
+                            return Ok(());
+                        }
+                        current_cursor = Some(cursor);
+                        continue;
+                    }
+                    res = transport.open_range_stream(&url, stream_range, &context) => res,
+                };
+
+                let mut stream = match open_res {
+                    Ok(s) => s,
+                    Err(net_err) => {
+                        if net_err.is_recoverable()
+                            && consecutive_retries < MAX_CONSECUTIVE_RETRIES
+                            && total_retries < MAX_TOTAL_CURSOR_RETRIES
+                            && !*cancel_rx_worker.borrow()
+                        {
+                            consecutive_retries += 1;
+                            total_retries += 1;
+                            if sleep_or_cancel(
+                                retry_backoff_delay(consecutive_retries),
+                                &mut cancel_rx_worker,
+                            )
+                            .await
+                            {
+                                return Ok(());
+                            }
+                            current_cursor = Some(cursor);
+                            continue;
+                        }
+                        return Err(FetchTrekError::Network(net_err));
+                    }
+                };
                 let mut bytes_read_from_stream: u64 = 0;
                 let expected_stream_len = stream_range.len();
 
+                let mut retry_cursor_from_progress = false;
                 loop {
                     if *cancel_rx_worker.borrow() {
                         return Ok(());
@@ -289,7 +345,7 @@ async fn execute_segmented_transfer_with_handle(
                     }
 
                     let buf = slab.as_mut_slice();
-                    let n = tokio::select! {
+                    let read_res: Result<usize, NetworkError> = tokio::select! {
                         _ = cancel_rx_worker.changed() => {
                             if *cancel_rx_worker.borrow() {
                                 return Ok(());
@@ -302,11 +358,10 @@ async fn execute_segmented_transfer_with_handle(
                                     if bytes_read_from_stream < expected_stream_len
                                         && cur_pos <= cur_limit
                                     {
-                                        return Err(FetchTrekError::Network(
-                                            NetworkError::ConnectionReset,
-                                        ));
+                                        Err(NetworkError::ConnectionReset)
+                                    } else {
+                                        Ok(0)
                                     }
-                                    break;
                                 }
                                 Ok(n) => {
                                     bytes_read_from_stream += n as u64;
@@ -316,12 +371,39 @@ async fn execute_segmented_transfer_with_handle(
                                         ));
                                     }
                                     bytes_received.fetch_add(n as u64, Ordering::Relaxed);
-                                    n
+                                    Ok(n)
                                 }
-                                Err(_) => {
-                                    return Err(FetchTrekError::Network(NetworkError::SocketTimeout));
-                                }
+                                Err(_) => Err(NetworkError::SocketTimeout),
                             }
+                        }
+                    };
+
+                    let n = match read_res {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(net_err) => {
+                            if bytes_read_from_stream > 0 {
+                                consecutive_retries = 0;
+                            }
+                            if net_err.is_recoverable()
+                                && consecutive_retries < MAX_CONSECUTIVE_RETRIES
+                                && total_retries < MAX_TOTAL_CURSOR_RETRIES
+                                && !*cancel_rx_worker.borrow()
+                            {
+                                consecutive_retries += 1;
+                                total_retries += 1;
+                                if sleep_or_cancel(
+                                    retry_backoff_delay(consecutive_retries),
+                                    &mut cancel_rx_worker,
+                                )
+                                .await
+                                {
+                                    return Ok(());
+                                }
+                                retry_cursor_from_progress = true;
+                                break;
+                            }
+                            return Err(FetchTrekError::Network(net_err));
                         }
                     };
 
@@ -337,6 +419,13 @@ async fn execute_segmented_transfer_with_handle(
 
                     cursor.advance_cursor(n as u64);
                     bytes_committed.fetch_add(n as u64, Ordering::Relaxed);
+                }
+
+                if retry_cursor_from_progress {
+                    current_cursor = Some(cursor);
+                } else {
+                    consecutive_retries = 0;
+                    total_retries = 0;
                 }
             }
 
@@ -421,10 +510,32 @@ async fn execute_single_stream_transfer_with_handle(
     counters.active_connections.fetch_add(1, Ordering::SeqCst);
     let _guard = ConnectionGuard(Arc::clone(&counters.active_connections));
 
-    let mut stream = transport
-        .open_stream(url, context)
-        .await
-        .map_err(FetchTrekError::Network)?;
+    let mut open_retries = 0u32;
+    let mut stream = loop {
+        let open_res = tokio::select! {
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    return Ok(0);
+                }
+                continue;
+            }
+            res = transport.open_stream(url, context) => res,
+        };
+        match open_res {
+            Ok(s) => break s,
+            Err(net_err)
+                if net_err.is_recoverable()
+                    && open_retries < MAX_CONSECUTIVE_RETRIES
+                    && !*cancel_rx.borrow() =>
+            {
+                open_retries += 1;
+                if sleep_or_cancel(retry_backoff_delay(open_retries), &mut cancel_rx).await {
+                    return Ok(0);
+                }
+            }
+            Err(net_err) => return Err(FetchTrekError::Network(net_err)),
+        }
+    };
 
     let mut offset = 0u64;
     loop {

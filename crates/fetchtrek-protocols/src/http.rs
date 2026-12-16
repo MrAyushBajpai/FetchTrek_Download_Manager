@@ -1,5 +1,6 @@
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use fetchtrek_core::{ByteStream, NetworkTransport, ProbeResult, SessionContext};
@@ -11,6 +12,9 @@ use reqwest::header::{
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use tokio_util::io::StreamReader;
+
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub struct HttpTransport {
@@ -43,8 +47,13 @@ impl HttpTransport {
     }
 
     fn client(&self) -> &Client {
-        self.client
-            .get_or_init(|| Client::builder().build().unwrap_or_else(|_| Client::new()))
+        self.client.get_or_init(|| {
+            Client::builder()
+                .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+                .read_timeout(DEFAULT_READ_TIMEOUT)
+                .build()
+                .unwrap_or_else(|_| Client::new())
+        })
     }
 }
 
@@ -63,8 +72,14 @@ impl NetworkTransport for HttpTransport {
             Err(e) => return Err(map_reqwest_error(e)),
         };
 
-        // Fallback to GET bytes=0-0 on 405 Method Not Allowed
-        let resp = if resp.status() == StatusCode::METHOD_NOT_ALLOWED {
+        // Fallback to GET bytes=0-0 when CDNs/signed URLs reject HEAD
+        let resp = if matches!(
+            resp.status(),
+            StatusCode::METHOD_NOT_ALLOWED
+                | StatusCode::NOT_IMPLEMENTED
+                | StatusCode::FORBIDDEN
+                | StatusCode::BAD_REQUEST
+        ) {
             let get_req = self.client().get(url).header(RANGE, "bytes=0-0");
             let get_req = apply_context(get_req, context);
             match get_req.send().await {
@@ -108,14 +123,14 @@ impl NetworkTransport for HttpTransport {
         let etag = headers
             .get(ETAG)
             .and_then(|val| val.to_str().ok())
-            .map(|s| s.trim_matches('"').to_string());
+            .and_then(parse_strong_etag);
 
         let mime_type = headers
             .get(CONTENT_TYPE)
             .and_then(|val| val.to_str().ok())
             .map(|s| s.to_string());
 
-        let suggested_filename = extract_suggested_filename(&resp, url);
+        let suggested_filename = extract_suggested_filename(&resp, resp.url().as_str());
 
         Ok(ProbeResult {
             total_bytes,
@@ -135,14 +150,16 @@ impl NetworkTransport for HttpTransport {
         let range_header = format!("bytes={}-{}", range.start, range.end);
         let mut req = self.client().get(url).header(RANGE, range_header);
 
-        if let Some(ref etag) = context.etag {
-            let formatted_etag = if etag.starts_with('"') || etag.starts_with("W/\"") {
-                etag.clone()
+        let if_range_sent = if let Some(ref etag) = context.etag {
+            if let Some(formatted_etag) = format_strong_if_range_etag(etag) {
+                req = req.header(IF_RANGE, formatted_etag);
+                true
             } else {
-                format!("\"{etag}\"")
-            };
-            req = req.header(IF_RANGE, formatted_etag);
-        }
+                false
+            }
+        } else {
+            false
+        };
 
         let req = apply_context(req, context);
 
@@ -159,9 +176,8 @@ impl NetworkTransport for HttpTransport {
                     if let Some(resp_etag) =
                         resp.headers().get(ETAG).and_then(|val| val.to_str().ok())
                     {
-                        let trimmed_resp = resp_etag.trim_matches('"');
-                        let trimmed_expected = expected_etag.trim_matches('"');
-                        if trimmed_resp != trimmed_expected {
+                        if normalize_etag_for_eq(resp_etag) != normalize_etag_for_eq(expected_etag)
+                        {
                             return Err(NetworkError::ETagMismatch);
                         }
                     }
@@ -195,8 +211,8 @@ impl NetworkTransport for HttpTransport {
                 return Err(NetworkError::ETagMismatch);
             }
             StatusCode::OK => {
-                // If If-Range was provided and server returned 200 OK, the ETag representation changed
-                if context.etag.is_some() {
+                // If strong If-Range was sent and server returned 200 OK, ETag representation changed
+                if if_range_sent {
                     return Err(NetworkError::ETagMismatch);
                 }
                 // If range was requested beyond 0 and server answered 200 OK without range
@@ -241,6 +257,42 @@ impl NetworkTransport for HttpTransport {
         let reader = StreamReader::new(byte_stream);
         Ok(Box::pin(reader))
     }
+}
+
+fn is_weak_etag(etag: &str) -> bool {
+    let t = etag.trim();
+    t.starts_with("W/") || t.starts_with("w/")
+}
+
+fn strip_enclosing_quotes(s: &str) -> &str {
+    s.strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(s)
+}
+
+fn parse_strong_etag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_weak_etag(trimmed) {
+        return None;
+    }
+    let unquoted = strip_enclosing_quotes(trimmed);
+    (!unquoted.is_empty()).then(|| unquoted.to_string())
+}
+
+fn format_strong_if_range_etag(etag: &str) -> Option<String> {
+    let trimmed = etag.trim();
+    if trimmed.is_empty() || is_weak_etag(trimmed) {
+        return None;
+    }
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("\"{trimmed}\""))
+    }
+}
+
+fn normalize_etag_for_eq(etag: &str) -> &str {
+    strip_enclosing_quotes(etag.trim())
 }
 
 fn apply_context(mut req: RequestBuilder, context: &SessionContext) -> RequestBuilder {

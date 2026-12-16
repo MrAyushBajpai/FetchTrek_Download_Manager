@@ -494,3 +494,172 @@ async fn test_single_stream_transfer_and_failure_cleanup_via_handle() {
         "Single-stream failure must release open handle so file removal succeeds immediately"
     );
 }
+
+#[tokio::test]
+async fn test_segmented_retry_resumes_from_committed_cursor_on_transient_faults() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct TransientFaultTransport {
+        payload: Arc<Vec<u8>>,
+        zero_range_attempts: AtomicUsize,
+        resumed_seg0_at_64k: AtomicBool,
+    }
+
+    #[async_trait]
+    impl NetworkTransport for TransientFaultTransport {
+        async fn probe(
+            &self,
+            _url: &str,
+            _context: &SessionContext,
+        ) -> Result<ProbeResult, NetworkError> {
+            Ok(ProbeResult {
+                total_bytes: Some(self.payload.len() as u64),
+                supports_ranges: true,
+                etag: None,
+                mime_type: Some("application/octet-stream".into()),
+                suggested_filename: Some("retry_seg.bin".into()),
+            })
+        }
+
+        async fn open_range_stream(
+            &self,
+            _url: &str,
+            range: ByteRange,
+            _context: &SessionContext,
+        ) -> Result<Pin<Box<dyn ByteStream>>, NetworkError> {
+            let start = range.start as usize;
+            let end = (range.end as usize + 1).min(self.payload.len());
+
+            if range.start == 0 {
+                let attempt = self.zero_range_attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    return Err(NetworkError::RateLimited);
+                }
+                if attempt == 1 {
+                    return Err(NetworkError::GatewayTimeout);
+                }
+                if attempt == 2 {
+                    // Deliver first 64 KiB then drop mid-stream so coordinator resumes from cursor
+                    let partial_end = (start + 64 * 1024).min(end);
+                    return Ok(Box::pin(std::io::Cursor::new(
+                        self.payload[start..partial_end].to_vec(),
+                    )));
+                }
+            } else if range.start == 64 * 1024 {
+                self.resumed_seg0_at_64k.store(true, Ordering::SeqCst);
+            }
+
+            Ok(Box::pin(std::io::Cursor::new(
+                self.payload[start..end].to_vec(),
+            )))
+        }
+    }
+
+    let payload: Arc<Vec<u8>> = Arc::new(
+        (0..512 * 1024)
+            .map(|i| ((i * 29 + 3) & 0xFF) as u8)
+            .collect(),
+    );
+    let transport = Arc::new(TransientFaultTransport {
+        payload: Arc::clone(&payload),
+        zero_range_attempts: AtomicUsize::new(0),
+        resumed_seg0_at_64k: AtomicBool::new(false),
+    });
+    let coordinator = DownloadCoordinator::new(
+        transport.clone(),
+        Arc::new(PositionalStorage::new()),
+        SlabPool::new(),
+    );
+    let temp_guard = TempFileGuard::new("seg_retry_resume");
+    let config = DownloadConfig::new("https://fetchtrek.local/retry_seg.bin", &temp_guard.path)
+        .with_connections(4)
+        .with_min_split_size(64 * 1024);
+
+    let summary = coordinator
+        .download(config)
+        .await
+        .expect("transient segment errors and mid-stream drop must recover automatically");
+    assert_eq!(summary.total_bytes, payload.len() as u64);
+    assert_eq!(summary.final_state, TaskState::Completed);
+    assert_eq!(
+        transport.zero_range_attempts.load(Ordering::SeqCst),
+        3,
+        "segment 0 must attempt initial tries then recover without re-requesting offset 0 after partial progress"
+    );
+    assert!(
+        transport.resumed_seg0_at_64k.load(Ordering::SeqCst),
+        "retry after partial flush must resume from committed cursor at 64 KiB"
+    );
+    assert_eq!(std::fs::read(&temp_guard.path).unwrap(), *payload);
+}
+
+#[tokio::test]
+async fn test_single_stream_retries_transient_open_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FlakyOpenSingleTransport {
+        payload: Vec<u8>,
+        open_attempts: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl NetworkTransport for FlakyOpenSingleTransport {
+        async fn probe(
+            &self,
+            _url: &str,
+            _context: &SessionContext,
+        ) -> Result<ProbeResult, NetworkError> {
+            Ok(ProbeResult {
+                total_bytes: None,
+                supports_ranges: false,
+                etag: None,
+                mime_type: Some("application/octet-stream".into()),
+                suggested_filename: Some("single_retry.bin".into()),
+            })
+        }
+
+        async fn open_range_stream(
+            &self,
+            _url: &str,
+            _range: ByteRange,
+            _context: &SessionContext,
+        ) -> Result<Pin<Box<dyn ByteStream>>, NetworkError> {
+            Err(NetworkError::NoRangeSupport)
+        }
+
+        async fn open_stream(
+            &self,
+            _url: &str,
+            _context: &SessionContext,
+        ) -> Result<Pin<Box<dyn ByteStream>>, NetworkError> {
+            let attempt = self.open_attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt < 2 {
+                return Err(NetworkError::ConnectionReset);
+            }
+            Ok(Box::pin(std::io::Cursor::new(self.payload.clone())))
+        }
+    }
+
+    let payload: Vec<u8> = (0..64 * 1024).map(|i| ((i * 13) & 0xFF) as u8).collect();
+    let transport = Arc::new(FlakyOpenSingleTransport {
+        payload: payload.clone(),
+        open_attempts: AtomicUsize::new(0),
+    });
+    let coordinator = DownloadCoordinator::new(
+        transport.clone(),
+        Arc::new(PositionalStorage::new()),
+        SlabPool::new(),
+    );
+    let temp_guard = TempFileGuard::new("single_open_retry");
+    let summary = coordinator
+        .download(DownloadConfig::new(
+            "https://fetchtrek.local/single_retry.bin",
+            &temp_guard.path,
+        ))
+        .await
+        .expect("transient open_stream errors must retry cleanly");
+
+    assert_eq!(summary.total_bytes, payload.len() as u64);
+    assert_eq!(transport.open_attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(std::fs::read(&temp_guard.path).unwrap(), payload);
+}
