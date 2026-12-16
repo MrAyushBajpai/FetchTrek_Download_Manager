@@ -128,7 +128,6 @@ export component Sidebar inherits Rectangle {
     in property <int> count_completed: 0;
     in property <int> count_failed: 0;
     in property <string> download_speed: "0.0 MB/s";
-    in property <string> upload_speed: "0.0 MB/s";
     in property <string> daemon_status: "Connecting...";
 
     property <color> daemon_status_color: root.daemon_status == "Connected" ? DesignTokens.status-green :
@@ -268,16 +267,6 @@ export component Sidebar inherits Rectangle {
                     root.filter_category_selected("Media Streams");
                 }
             }
-
-            SidebarItem {
-                text: "BitTorrent";
-                icon_name: "swarm";
-                is_selected: root.selected_category == "BitTorrent";
-                clicked => {
-                    root.selected_category = "BitTorrent";
-                    root.filter_category_selected("BitTorrent");
-                }
-            }
         }
 
         // Spacer to push bottom bar down
@@ -302,7 +291,7 @@ export component Sidebar inherits Rectangle {
                     height: 26px;
 
                     Text {
-                        text: "↓ " + root.download_speed + "   ↑ " + root.upload_speed;
+                        text: "↓ " + root.download_speed;
                         font-size: 11px;
                         font-family: DesignTokens.font-mono;
                         font-weight: 600;

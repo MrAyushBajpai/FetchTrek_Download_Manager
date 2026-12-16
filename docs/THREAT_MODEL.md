@@ -13,15 +13,15 @@ FetchTrek is divided into isolated processes and privilege boundaries:
 ```
 +-------------------------------------------------------------+
 |                     UNTRUSTED NETWORK                       |
-|   HTTP/HTTPS Servers | HLS/DASH CDNs | BitTorrent Swarm     |
+|        HTTP/HTTPS Servers      |       HLS/DASH CDNs         |
 +-------------------------------------------------------------+
-                              │ (TLS, TCP, UDP)
+                              │ (TLS, TCP)
                               ▼
 +─────────────────────────────────────────────────────────────+
 |               FETCHTREK DAEMON SERVICE PROCESS              |
-|  - Protocol Parsers (Bencode, M3U8, MPD XML, HTTP Headers)  |
+|  - Protocol Parsers (M3U8, MPD XML, HTTP Headers)           |
 |  - Memory Arena & Positional Disk Storage Mapper           |
-|  - Cryptographic Verification Engine (SHA-1, AES-128-CBC)   |
+|  - Cryptographic Decryption Engine (AES-128-CBC)            |
 |  - SQLite WAL Persistence Engine                            |
 +─────────────────────────────────────────────────────────────+
                               ▲ (Local IPC Only)
@@ -45,19 +45,17 @@ FetchTrek is divided into isolated processes and privilege boundaries:
 
 ## 2. Threat Analysis & Mitigations
 
-### A. Malicious BitTorrent Swarm Inputs (BEP 0003, BEP 0015)
-- **Threat (Path Traversal - FT-QA-001)**: Malicious `.torrent` files or magnet metadata containing `../`, absolute Windows drive roots (`C:\`), or UNC paths (`\\server\share`) designed to overwrite system files.
-  - *Mitigation*: The `TorrentMeta` parser strictly rejects absolute paths, null bytes, reserved Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`), and traversal sequences before any filesystem descriptors are allocated.
-- **Threat (Poisoned Blocks & Swarm Sybil Attacks - FT-QA-005)**: Malicious peers injecting corrupt or misaligned payload blocks.
-  - *Mitigation*: Unsolicited or misaligned blocks (not aligned to 16 KiB) are discarded immediately. Incoming blocks are assembled exclusively in memory. The entire piece payload is cryptographically validated against the torrent's SHA-1 hash before being committed to persistent storage.
-
-### B. Malicious Media Streams (HLS & MPEG-DASH - FT-QA-016)
+### A. Malicious Media Streams (HLS & MPEG-DASH - FT-QA-016)
 - **Threat (Memory Exhaustion / Parser Denial of Service)**: Infinite or circular playlists, manifests with extreme durations (`mediaPresentationDuration="PT100000000S"`), or infinitesimal segment durations (`timescale="0" duration="0"`) designed to cause gigabyte heap allocations.
   - *Mitigation*: Strict architectural ceilings are enforced:
     - Maximum manifest size: `10 MiB` (`MAX_MANIFEST_BYTES`).
     - Maximum media variants: `1,000` (`MAX_MEDIA_VARIANTS`).
     - Maximum media segments: `50,000` (`MAX_MEDIA_SEGMENTS`).
     - Manifests violating these bounds or specifying non-positive segment durations fail parsing with `MediaError::MalformedManifest`.
+
+### B. Path & Scheme Input Validation (FT-QA-012)
+- **Threat (Path Traversal / Unsafe Schemes)**: Untrusted URLs or filenames containing `file://` / `ftp://` / `javascript:` schemes, `../` traversal, UNC paths, or Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`).
+  - *Mitigation*: The daemon restricts URLs strictly to `http://` and `https://` and rejects traversal sequences, null bytes, and reserved device filenames before creating files.
 
 ### C. Local IPC Endpoint Hijacking (FT-QA-002)
 - **Threat (Elevation of Privilege / Unauthorized Control)**: Other non-privileged user accounts or local processes injecting download commands or exfiltrating download metadata.

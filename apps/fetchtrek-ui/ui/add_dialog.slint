@@ -4,7 +4,6 @@ import { VectorIcon } from "icons.slint";
 
 export struct AddTaskFormData {
     url: string,
-    torrent_source: string,
     batch_urls: string,
     import_file_path: string,
     destination_path: string,
@@ -14,7 +13,7 @@ export struct AddTaskFormData {
     user_agent: string,
     cookies: string,
     store_in_vault: bool,
-    active_tab: int, // 0: URL, 1: Torrent / Magnet, 2: Batch Links, 3: Import File
+    active_tab: int, // 0: URL, 1: Batch Links, 2: Import File
 }
 
 component DialogButton inherits Rectangle {
@@ -145,7 +144,6 @@ component TabButton inherits Rectangle {
 export component AddDownloadModal inherits Rectangle {
     in-out property <AddTaskFormData> form_data: {
         url: "",
-        torrent_source: "",
         batch_urls: "",
         import_file_path: "",
         destination_path: "C:\\Downloads",
@@ -165,7 +163,6 @@ export component AddDownloadModal inherits Rectangle {
     callback cancel();
     callback paste_clipboard();
     callback browse_destination();
-    callback browse_torrent_file();
     callback browse_import_file();
 
     width: 600px;
@@ -271,24 +268,17 @@ export component AddDownloadModal inherits Rectangle {
                 }
 
                 TabButton {
-                    label: "Torrent / Magnet";
-                    icon_name: "swarm";
+                    label: "Batch Links";
+                    icon_name: "list";
                     is-active: root.form_data.active_tab == 1;
                     clicked => { root.form_data.active_tab = 1; }
                 }
 
                 TabButton {
-                    label: "Batch Links";
-                    icon_name: "list";
-                    is-active: root.form_data.active_tab == 2;
-                    clicked => { root.form_data.active_tab = 2; }
-                }
-
-                TabButton {
                     label: "Import File";
                     icon_name: "file-text";
-                    is-active: root.form_data.active_tab == 3;
-                    clicked => { root.form_data.active_tab = 3; }
+                    is-active: root.form_data.active_tab == 2;
+                    clicked => { root.form_data.active_tab = 2; }
                 }
             }
         }
@@ -390,96 +380,8 @@ export component AddDownloadModal inherits Rectangle {
             }
         }
 
-        // TAB 1: Torrent / Magnet
+        // TAB 1: Batch Links
         if root.form_data.active_tab == 1 : VerticalLayout {
-            alignment: start;
-            spacing: 6px;
-
-            Text {
-                text: "Magnet URI or Local .torrent File";
-                font-size: 12px;
-                font-weight: 600;
-                color: DesignTokens.text-secondary;
-            }
-
-            Rectangle {
-                height: 38px;
-                background: DesignTokens.surface-input;
-                border-radius: 7px;
-                border-width: torrent_input.has-focus ? 2px : 1px;
-                border-color: torrent_input.has-focus ? DesignTokens.border-focus : DesignTokens.border-control;
-
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 6px;
-                    spacing: 8px;
-
-                    Rectangle {
-                        horizontal-stretch: 1.0;
-                        clip: true;
-
-                        if torrent_input.text == "" : Text {
-                            x: 0px;
-                            y: 0px;
-                            width: parent.width;
-                            height: parent.height;
-                            text: "magnet:?xt=urn:btih:... or path to .torrent file";
-                            font-size: 12px;
-                            font-family: DesignTokens.font-mono;
-                            color: DesignTokens.text-muted;
-                            horizontal-alignment: left;
-                            vertical-alignment: center;
-                        }
-
-                        torrent_input := TextInput {
-                            x: 0px;
-                            y: 0px;
-                            width: parent.width;
-                            height: parent.height;
-                            text <=> root.form_data.torrent_source;
-                            font-size: 12px;
-                            font-family: DesignTokens.font-mono;
-                            color: DesignTokens.text-primary;
-                            vertical-alignment: center;
-                            accessible-role: text-input;
-                            accessible-label: "Magnet link or torrent file path";
-                        }
-                    }
-
-                    VerticalLayout {
-                        alignment: center;
-                        Rectangle {
-                            width: 106px;
-                            height: 26px;
-                            border-radius: 5px;
-                            background: torrent_browse_touch.has-hover ? DesignTokens.surface-hover : DesignTokens.surface-card;
-                            border-width: 1px;
-                            border-color: DesignTokens.border-control;
-
-                            torrent_browse_touch := TouchArea {
-                                accessible-role: button;
-                                accessible-label: "Choose .torrent file";
-                                clicked => { root.browse_torrent_file(); }
-                            }
-
-                            HorizontalLayout {
-                                alignment: center;
-                                Text {
-                                    text: "Choose .torrent";
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                    color: DesignTokens.text-primary;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // TAB 2: Batch Links
-        if root.form_data.active_tab == 2 : VerticalLayout {
             alignment: start;
             spacing: 6px;
 
@@ -505,8 +407,8 @@ export component AddDownloadModal inherits Rectangle {
             }
         }
 
-        // TAB 3: Import File
-        if root.form_data.active_tab == 3 : VerticalLayout {
+        // TAB 2: Import File
+        if root.form_data.active_tab == 2 : VerticalLayout {
             alignment: start;
             spacing: 8px;
 
@@ -1029,8 +931,7 @@ export component AddDownloadModal inherits Rectangle {
             }
 
             DialogButton {
-                text: root.form_data.active_tab == 1 ? "Add Torrent" :
-                      (root.form_data.active_tab == 2 || root.form_data.active_tab == 3) ? "Queue All" : "Add Download";
+                text: (root.form_data.active_tab == 1 || root.form_data.active_tab == 2) ? "Queue All" : "Add Download";
                 icon_name: "download";
                 is-primary: true;
                 clicked => { root.submit(root.form_data); }

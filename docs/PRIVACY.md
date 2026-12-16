@@ -11,7 +11,7 @@
 FetchTrek is engineered from the ground up under a strict **Zero-Telemetry Principle**. The application does not collect, track, transmit, or monetize any user data, download URLs, telemetry metrics, or operational logs.
 
 ### Formal Guarantees
-1. **No External Network Calls**: FetchTrek initiates network connections *exclusively* to endpoints explicitly requested by the user (HTTP/HTTPS file downloads, HLS/DASH media stream sources, BitTorrent trackers, and BitTorrent swarm peers).
+1. **No External Network Calls**: FetchTrek initiates network connections *exclusively* to endpoints explicitly requested by the user (HTTP/HTTPS file downloads and HLS/DASH media stream sources).
 2. **Zero Third-Party SDKs**: No analytics platforms (e.g., Google Analytics, Mixpanel, Segment), error-reporting beacons (e.g., Sentry, Bugsnag, Crashlytics), or remote configuration services are bundled or linked into any binary crate.
 3. **No Automatic Update Pings**: FetchTrek does not ping external update servers in the background. Software releases and package updates are delivered transparently via native OS package managers and GitHub releases.
 4. **No Identity Profiling**: The application does not assign, store, or transmit machine GUIDs, hardware IDs, MAC addresses, or persistent telemetry identifiers.

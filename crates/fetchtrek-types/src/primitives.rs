@@ -63,9 +63,8 @@ impl fmt::Display for ByteRange {
 pub enum Protocol {
     Http = 0,
     Https = 1,
-    BitTorrent = 2,
-    Hls = 3,
-    Dash = 4,
+    Hls = 2,
+    Dash = 3,
 }
 
 impl Protocol {
@@ -81,9 +80,8 @@ impl TryFrom<u8> for Protocol {
         match value {
             0 => Ok(Self::Http),
             1 => Ok(Self::Https),
-            2 => Ok(Self::BitTorrent),
-            3 => Ok(Self::Hls),
-            4 => Ok(Self::Dash),
+            2 => Ok(Self::Hls),
+            3 => Ok(Self::Dash),
             _ => Err(()),
         }
     }
@@ -94,7 +92,6 @@ impl fmt::Display for Protocol {
         match self {
             Self::Http => write!(f, "http"),
             Self::Https => write!(f, "https"),
-            Self::BitTorrent => write!(f, "bittorrent"),
             Self::Hls => write!(f, "hls"),
             Self::Dash => write!(f, "dash"),
         }

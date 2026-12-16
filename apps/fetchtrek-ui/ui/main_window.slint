@@ -34,7 +34,6 @@ export component MainWindow inherits Window {
     in property <int> selected_count: 0;
     in property <string> focused_task_id: "";
     in property <string> aggregate_download_speed: "0.0 MB/s";
-    in property <string> aggregate_upload_speed: "0.0 MB/s";
     in property <string> daemon_status: "Connecting...";
 
     in-out property <bool> is_inspector_expanded: true;
@@ -80,7 +79,6 @@ export component MainWindow inherits Window {
     callback add_modal_cancel();
     callback add_modal_paste_clipboard();
     callback add_modal_browse_path();
-    callback add_modal_browse_torrent();
     callback add_modal_browse_import_file();
     callback settings_modal_save(UserSettingsData);
     callback settings_modal_cancel();
@@ -159,7 +157,6 @@ export component MainWindow inherits Window {
                 count_completed: root.count_completed;
                 count_failed: root.count_failed;
                 download_speed: root.aggregate_download_speed;
-                upload_speed: root.aggregate_upload_speed;
                 daemon_status: root.daemon_status;
                 filter_category_selected(cat) => { root.filter_category_selected(cat); }
             }
@@ -222,7 +219,6 @@ export component MainWindow inherits Window {
             cancel => { root.add_modal_cancel(); }
             paste_clipboard => { root.add_modal_paste_clipboard(); }
             browse_destination => { root.add_modal_browse_path(); }
-            browse_torrent_file => { root.add_modal_browse_torrent(); }
             browse_import_file => { root.add_modal_browse_import_file(); }
         }
     }

@@ -1,21 +1,20 @@
 //! Milestone M4 Feature Complete Exit Gate Integration Test.
 //!
 //! Validates end-to-end multi-protocol media stream capture (HLS AES-128, MPEG-DASH fMP4)
-//! and P2P BitTorrent swarm distribution with SHA-1 piece verification, mixed-protocol
-//! concurrency, and atomic 10 Hz telemetry under a sub-4.0s execution budget.
+//! alongside multi-connection HTTP concurrency and atomic 10 Hz telemetry under a sub-4.0s execution budget.
 
 #![allow(clippy::unreadable_literal)]
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fetchtrek_daemon::{DaemonConfig, DaemonEngine, TaskController};
 use fetchtrek_ipc::endpoint_with_name;
 use fetchtrek_persistence::TaskRecord;
-use fetchtrek_protocols::{encrypt_aes128_cbc, sha1, BencodeValue, PeerHandshake, PeerMessage};
+use fetchtrek_protocols::encrypt_aes128_cbc;
 use fetchtrek_types::TaskState;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -200,51 +199,6 @@ fn create_synthetic_fmp4_fragment(seq: u32, payload_size: usize) -> Vec<u8> {
     fragment
 }
 
-fn create_test_torrent_file(
-    path: &Path,
-    name: &str,
-    tracker_url: &str,
-    piece_length: u32,
-    pieces: &[[u8; 20]],
-    total_length: u64,
-) -> [u8; 20] {
-    let mut info = BTreeMap::new();
-    info.insert(
-        b"name".to_vec(),
-        BencodeValue::Bytes(name.as_bytes().to_vec()),
-    );
-    info.insert(
-        b"length".to_vec(),
-        BencodeValue::Integer(total_length as i64),
-    );
-    info.insert(
-        b"piece length".to_vec(),
-        BencodeValue::Integer(piece_length as i64),
-    );
-
-    let mut pieces_concat = Vec::with_capacity(pieces.len() * 20);
-    for p in pieces {
-        pieces_concat.extend_from_slice(p);
-    }
-    info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces_concat));
-
-    let info_val = BencodeValue::Dict(info);
-    let info_bytes = info_val.encode();
-    let info_hash = sha1(&info_bytes);
-
-    let mut root = BTreeMap::new();
-    root.insert(
-        b"announce".to_vec(),
-        BencodeValue::Bytes(tracker_url.as_bytes().to_vec()),
-    );
-    root.insert(b"info".to_vec(), info_val);
-
-    let encoded = BencodeValue::Dict(root).encode();
-    std::fs::write(path, encoded).expect("write torrent file");
-
-    info_hash
-}
-
 #[derive(Clone)]
 struct HttpRoute {
     content_type: String,
@@ -252,34 +206,14 @@ struct HttpRoute {
     is_stream_file: bool,
 }
 
-#[derive(Clone)]
-struct TorrentMockData {
-    num_pieces: usize,
-    piece_size: u32,
-    payload: Arc<Vec<u8>>,
-}
-
-type HaveRecordList = Arc<std::sync::Mutex<Vec<(u32, [u8; 20])>>>;
-
 struct MockIntegratedServer {
     http_url: String,
-    peer_port: u16,
     shutdown_tx: Option<oneshot::Sender<()>>,
-    peer_shutdown_tx: Option<oneshot::Sender<()>>,
     routes: Arc<RwLock<HashMap<String, HttpRoute>>>,
-    torrents: Arc<RwLock<HashMap<[u8; 20], Arc<TorrentMockData>>>>,
-    have_recorded: HaveRecordList,
 }
 
 impl MockIntegratedServer {
     async fn start() -> Self {
-        // 1. Bind Peer TCP Listener
-        let peer_listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind peer listener");
-        let peer_port = peer_listener.local_addr().expect("peer addr").port();
-
-        // 2. Bind HTTP Listener
         let http_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind http listener");
@@ -287,11 +221,8 @@ impl MockIntegratedServer {
         let http_url = format!("http://127.0.0.1:{http_port}");
 
         let routes = Arc::new(RwLock::new(HashMap::<String, HttpRoute>::new()));
-        let torrents = Arc::new(RwLock::new(HashMap::new()));
-        let have_recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
 
         let (http_shutdown_tx, mut http_shutdown_rx) = oneshot::channel::<()>();
-        let (peer_shutdown_tx, mut peer_shutdown_rx) = oneshot::channel::<()>();
 
         // Spawn HTTP dispatch loop
         let routes_clone = Arc::clone(&routes);
@@ -337,29 +268,6 @@ impl MockIntegratedServer {
                                 if lower.starts_with("range:") {
                                     range_header = Some(line["range:".len()..].trim().to_string());
                                 }
-                            }
-
-                            // Dynamic Tracker Announce routing (BEP 0003 & BEP 0023 compact peer response)
-                            if path == "/announce" || path == "announce" {
-                                let mut peer_bytes = Vec::with_capacity(6);
-                                peer_bytes.extend_from_slice(&[127, 0, 0, 1]);
-                                peer_bytes.extend_from_slice(&peer_port.to_be_bytes());
-
-                                let mut resp_dict = BTreeMap::new();
-                                resp_dict.insert(b"interval".to_vec(), BencodeValue::Integer(1800));
-                                resp_dict.insert(b"peers".to_vec(), BencodeValue::Bytes(peer_bytes));
-                                let body = BencodeValue::Dict(resp_dict).encode();
-
-                                let resp = format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                    body.len()
-                                );
-                                let _ = socket.write_all(resp.as_bytes()).await;
-                                if method != "HEAD" {
-                                    let _ = socket.write_all(&body).await;
-                                }
-                                let _ = socket.shutdown().await;
-                                return;
                             }
 
                             let clean_path = path.trim_start_matches('/');
@@ -432,36 +340,10 @@ impl MockIntegratedServer {
             }
         });
 
-        // Spawn BitTorrent TCP Peer loop
-        let torrents_clone = Arc::clone(&torrents);
-        let have_rec_clone = Arc::clone(&have_recorded);
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut peer_shutdown_rx => break,
-                    res = peer_listener.accept() => {
-                        let (socket, _) = match res {
-                            Ok(s) => s,
-                            Err(_) => break,
-                        };
-                        let t_map = Arc::clone(&torrents_clone);
-                        let h_rec = Arc::clone(&have_rec_clone);
-                        tokio::spawn(async move {
-                            handle_mock_peer(socket, t_map, h_rec).await;
-                        });
-                    }
-                }
-            }
-        });
-
         Self {
             http_url,
-            peer_port,
             shutdown_tx: Some(http_shutdown_tx),
-            peer_shutdown_tx: Some(peer_shutdown_tx),
             routes,
-            torrents,
-            have_recorded,
         }
     }
 
@@ -482,40 +364,11 @@ impl MockIntegratedServer {
             },
         );
     }
-
-    async fn register_torrent(
-        &self,
-        info_hash: [u8; 20],
-        num_pieces: usize,
-        piece_size: u32,
-        payload: Arc<Vec<u8>>,
-    ) {
-        let mut t = self.torrents.write().await;
-        t.insert(
-            info_hash,
-            Arc::new(TorrentMockData {
-                num_pieces,
-                piece_size,
-                payload,
-            }),
-        );
-    }
-
-    fn get_recorded_haves_for(&self, info_hash: [u8; 20]) -> Vec<u32> {
-        let rec = self.have_recorded.lock().unwrap();
-        rec.iter()
-            .filter(|(_, ih)| *ih == info_hash)
-            .map(|(p, _)| *p)
-            .collect()
-    }
 }
 
 impl Drop for MockIntegratedServer {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(tx) = self.peer_shutdown_tx.take() {
             let _ = tx.send(());
         }
     }
@@ -542,106 +395,6 @@ fn parse_range_slice(range_val: &str, total_len: usize) -> (usize, usize) {
     }
     end = end.min(total_len.saturating_sub(1));
     (start, end)
-}
-
-async fn handle_mock_peer(
-    mut socket: tokio::net::TcpStream,
-    torrents: Arc<RwLock<HashMap<[u8; 20], Arc<TorrentMockData>>>>,
-    have_recorded: HaveRecordList,
-) {
-    let client_hs = match PeerHandshake::read_from(&mut socket, None).await {
-        Ok(hs) => hs,
-        Err(_) => return,
-    };
-
-    let server_hs = PeerHandshake::new(client_hs.info_hash, *b"-FT0001-MOCKPEER0001");
-    if server_hs.write_to(&mut socket).await.is_err() {
-        return;
-    }
-
-    let torrent = {
-        let t_guard = torrents.read().await;
-        t_guard.get(&client_hs.info_hash).cloned()
-    };
-
-    let torrent = match torrent {
-        Some(t) => t,
-        None => return,
-    };
-
-    // Bitfield message: all pieces available
-    let num_bytes = torrent.num_pieces.div_ceil(8);
-    let mut bitfield = vec![0u8; num_bytes];
-    for p in 0..torrent.num_pieces {
-        bitfield[p / 8] |= 1 << (7 - (p % 8));
-    }
-
-    let bf_msg = PeerMessage::Bitfield(bitfield);
-    if socket.write_all(&bf_msg.encode()).await.is_err() {
-        return;
-    }
-
-    if socket
-        .write_all(&PeerMessage::Unchoke.encode())
-        .await
-        .is_err()
-    {
-        return;
-    }
-
-    loop {
-        let mut len_bytes = [0u8; 4];
-        if socket.read_exact(&mut len_bytes).await.is_err() {
-            break;
-        }
-        let len = u32::from_be_bytes(len_bytes);
-        if len == 0 {
-            continue; // Keep-alive
-        }
-        if len > 131_072 {
-            break;
-        }
-        let mut body = vec![0u8; len as usize];
-        if socket.read_exact(&mut body).await.is_err() {
-            break;
-        }
-
-        let msg = match PeerMessage::decode_payload(len, &body) {
-            Ok(m) => m,
-            Err(_) => break,
-        };
-
-        match msg {
-            PeerMessage::Request {
-                index,
-                begin,
-                length,
-            } => {
-                let start = (index as usize * torrent.piece_size as usize) + begin as usize;
-                let end = start + length as usize;
-                if end <= torrent.payload.len() {
-                    let block = torrent.payload[start..end].to_vec();
-                    let piece_msg = PeerMessage::Piece {
-                        index,
-                        begin,
-                        block,
-                    };
-                    if socket.write_all(&piece_msg.encode()).await.is_err() {
-                        break;
-                    }
-                }
-            }
-            PeerMessage::Have { piece_index } => {
-                if let Ok(mut rec) = have_recorded.lock() {
-                    rec.push((piece_index, client_hs.info_hash));
-                }
-            }
-            PeerMessage::Interested => {
-                let _ = socket.write_all(&PeerMessage::Unchoke.encode()).await;
-            }
-            _ => {}
-        }
-    }
 }
 
 async fn wait_for_task_state(
@@ -682,7 +435,7 @@ async fn wait_for_task_state(
             }
         }
 
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 }
 
@@ -699,8 +452,8 @@ async fn test_milestone_m4_feature_complete_exit_gate() {
 
     let mock_server = MockIntegratedServer::start().await;
     println!(
-        "Mock Integrated Server listening at HTTP: {}, TCP Peer: {}",
-        mock_server.http_url, mock_server.peer_port
+        "Mock Integrated Server listening at HTTP: {}",
+        mock_server.http_url
     );
 
     // -------------------------------------------------------------------------
@@ -980,104 +733,11 @@ async fn test_milestone_m4_feature_complete_exit_gate() {
     println!("Phase 3 Gate PASS: 100% SHA-256 match on assembled fMP4 DASH stream.");
 
     // -------------------------------------------------------------------------
-    // Phase 4: End-to-End BitTorrent Swarm Transfer & Seeding Handshake
+    // Phase 4: Mixed Multi-Protocol Concurrency & 10 Hz Telemetry Stress
     // -------------------------------------------------------------------------
-    println!("\n--- [Phase 4] End-to-End BitTorrent Swarm Transfer & Seeding Handshake ---");
-    const PIECE_SIZE: u32 = 32_768;
-    const PIECE_COUNT: usize = 4;
-    const TORRENT_TOTAL_SIZE: u64 = (PIECE_SIZE as u64) * (PIECE_COUNT as u64); // 128 KiB
-
-    let mut torrent_payload = vec![0u8; TORRENT_TOTAL_SIZE as usize];
-    for (i, b) in torrent_payload.iter_mut().enumerate() {
-        *b = (((i.wrapping_mul(37)).wrapping_add(19)) % 256) as u8;
-    }
-    let torrent_expected_sha256 = sha256(&torrent_payload);
-
-    let mut piece_hashes = Vec::with_capacity(PIECE_COUNT);
-    for p in 0..PIECE_COUNT {
-        let start = p * (PIECE_SIZE as usize);
-        let end = start + (PIECE_SIZE as usize);
-        piece_hashes.push(sha1(&torrent_payload[start..end]));
-    }
-
-    let torrent_file_path = temp.path.join("p4_sample.torrent");
-    let tracker_announce_url = format!("{}/announce", mock_server.http_url);
-    let p4_info_hash = create_test_torrent_file(
-        &torrent_file_path,
-        "p4_torrent_output.bin",
-        &tracker_announce_url,
-        PIECE_SIZE,
-        &piece_hashes,
-        TORRENT_TOTAL_SIZE,
-    );
-
-    mock_server
-        .register_torrent(
-            p4_info_hash,
-            PIECE_COUNT,
-            PIECE_SIZE,
-            Arc::new(torrent_payload.clone()),
-        )
-        .await;
-
-    let torrent_dest = dl_dir.join("p4_torrent_output.bin");
-    let torrent_task = daemon
-        .controller
-        .add_task(
-            &torrent_file_path.to_string_lossy(),
-            Some(&torrent_dest.to_string_lossy()),
-            Some("p4_torrent_output.bin"),
-            Some(4),
-            None,
-        )
-        .await
-        .expect("add torrent task failed");
-
-    assert_eq!(torrent_task.protocol, "bittorrent");
-
-    wait_for_task_state(
-        &daemon.controller,
-        torrent_task.id,
-        TaskState::Completed,
-        Duration::from_secs(5),
-    )
-    .await
-    .expect("torrent task failed to complete");
-
-    assert!(torrent_dest.is_file(), "BitTorrent output file must exist");
-    let torrent_actual_bytes = std::fs::read(&torrent_dest).expect("read torrent output file");
-    let torrent_actual_sha256 = sha256(&torrent_actual_bytes);
-    assert_eq!(
-        torrent_actual_sha256, torrent_expected_sha256,
-        "BitTorrent payload SHA-256 parity mismatch"
-    );
-
-    let have_wait_start = Instant::now();
-    let recorded_haves = loop {
-        let observed = mock_server.get_recorded_haves_for(p4_info_hash);
-        if (0..PIECE_COUNT as u32).all(|p| observed.contains(&p))
-            || have_wait_start.elapsed() > Duration::from_millis(750)
-        {
-            break observed;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    };
-    for p in 0..PIECE_COUNT as u32 {
-        assert!(
-            recorded_haves.contains(&p),
-            "Mock peer must have received Have message for piece {} (observed: {:?})",
-            p,
-            recorded_haves
-        );
-    }
-    println!("Phase 4 Gate PASS: 100% SHA-256 match on 128 KiB BitTorrent swarm transfer with all 4 pieces verified.");
-
-    // -------------------------------------------------------------------------
-    // Phase 5: Mixed Multi-Protocol Concurrency & 10 Hz Telemetry Stress
-    // -------------------------------------------------------------------------
-    println!("\n--- [Phase 5] Mixed Multi-Protocol Concurrency & 10 Hz Telemetry Stress ---");
-    // 1. HTTP payload (128 KiB)
-    const HTTP_PAYLOAD_SIZE: usize = 128 * 1024;
+    println!("\n--- [Phase 4] Mixed Multi-Protocol Concurrency & 10 Hz Telemetry Stress ---");
+    // 1. HTTP payload (4 MiB so workers stay active long enough for telemetry sampling)
+    const HTTP_PAYLOAD_SIZE: usize = 4 * 1024 * 1024;
     let mut http_payload = vec![0u8; HTTP_PAYLOAD_SIZE];
     for (i, b) in http_payload.iter_mut().enumerate() {
         *b = (((i.wrapping_mul(71)).wrapping_add(53)) % 256) as u8;
@@ -1132,39 +792,8 @@ async fn test_milestone_m4_feature_complete_exit_gate() {
         )
         .await;
 
-    // 3. BitTorrent payload (128 KiB)
-    let mut p5_torrent_payload = vec![0u8; TORRENT_TOTAL_SIZE as usize];
-    for (i, b) in p5_torrent_payload.iter_mut().enumerate() {
-        *b = (((i.wrapping_mul(83)).wrapping_add(11)) % 256) as u8;
-    }
-    let p5_torrent_expected_sha256 = sha256(&p5_torrent_payload);
-    let mut p5_piece_hashes = Vec::with_capacity(PIECE_COUNT);
-    for p in 0..PIECE_COUNT {
-        let start = p * (PIECE_SIZE as usize);
-        let end = start + (PIECE_SIZE as usize);
-        p5_piece_hashes.push(sha1(&p5_torrent_payload[start..end]));
-    }
-    let p5_torrent_file = temp.path.join("p5_sample.torrent");
-    let p5_info_hash = create_test_torrent_file(
-        &p5_torrent_file,
-        "p5_torrent_output.bin",
-        &tracker_announce_url,
-        PIECE_SIZE,
-        &p5_piece_hashes,
-        TORRENT_TOTAL_SIZE,
-    );
-    mock_server
-        .register_torrent(
-            p5_info_hash,
-            PIECE_COUNT,
-            PIECE_SIZE,
-            Arc::new(p5_torrent_payload.clone()),
-        )
-        .await;
-
     let p5_http_dest = dl_dir.join("p5_http_file.bin");
     let p5_hls_dest = dl_dir.join("p5_hls_stream.mp4");
-    let p5_torrent_dest = dl_dir.join("p5_torrent_output.bin");
 
     let t_http = daemon
         .controller
@@ -1190,19 +819,7 @@ async fn test_milestone_m4_feature_complete_exit_gate() {
         .await
         .expect("add concurrent hls task failed");
 
-    let t_torrent = daemon
-        .controller
-        .add_task(
-            &p5_torrent_file.to_string_lossy(),
-            Some(&p5_torrent_dest.to_string_lossy()),
-            Some("p5_torrent_output.bin"),
-            Some(4),
-            None,
-        )
-        .await
-        .expect("add concurrent torrent task failed");
-
-    // Monitor 10 Hz telemetry loop while all 3 run concurrently
+    // Monitor 10 Hz telemetry loop while both run concurrently
     let stress_start = Instant::now();
     let mut observed_telemetry = false;
     let mut observed_active_conns = false;
@@ -1221,32 +838,25 @@ async fn test_milestone_m4_feature_complete_exit_gate() {
             }
         }
 
-        let (s1, s2, s3) = {
+        let (s1, s2) = {
             let db = daemon.database.lock().unwrap();
             let s1 = db.get_task_by_id(t_http.id).unwrap().map(|t| t.status);
             let s2 = db.get_task_by_id(t_hls.id).unwrap().map(|t| t.status);
-            let s3 = db.get_task_by_id(t_torrent.id).unwrap().map(|t| t.status);
-            (s1, s2, s3)
+            (s1, s2)
         };
 
-        if s1 == Some(TaskState::FatalError)
-            || s2 == Some(TaskState::FatalError)
-            || s3 == Some(TaskState::FatalError)
-        {
+        if s1 == Some(TaskState::FatalError) || s2 == Some(TaskState::FatalError) {
             panic!(
-                "A concurrent task failed with FatalError: HTTP={:?}, HLS={:?}, Torrent={:?}",
-                s1, s2, s3
+                "A concurrent task failed with FatalError: HTTP={:?}, HLS={:?}",
+                s1, s2
             );
         }
 
-        if s1 == Some(TaskState::Completed)
-            && s2 == Some(TaskState::Completed)
-            && s3 == Some(TaskState::Completed)
-        {
+        if s1 == Some(TaskState::Completed) && s2 == Some(TaskState::Completed) {
             break;
         }
 
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 
     assert!(
@@ -1272,19 +882,12 @@ async fn test_milestone_m4_feature_complete_exit_gate() {
         "Concurrent HLS SHA-256 parity mismatch"
     );
 
-    let actual_torrent = std::fs::read(&p5_torrent_dest).expect("read concurrent torrent output");
-    assert_eq!(
-        sha256(&actual_torrent),
-        p5_torrent_expected_sha256,
-        "Concurrent BitTorrent SHA-256 parity mismatch"
-    );
-
-    println!("Phase 5 Gate PASS: HTTP, HLS and BitTorrent completed concurrently with verified telemetry and 100% SHA-256 parity.");
+    println!("Phase 4 Gate PASS: HTTP and HLS completed concurrently with verified telemetry and 100% SHA-256 parity.");
 
     // -------------------------------------------------------------------------
-    // Phase 6: Session Teardown, Staging Cleanup & Clean WAL Checkpoint
+    // Phase 5: Session Teardown, Staging Cleanup & Clean WAL Checkpoint
     // -------------------------------------------------------------------------
-    println!("\n--- [Phase 6] Session Teardown, Staging Cleanup & Clean WAL Checkpoint ---");
+    println!("\n--- [Phase 5] Session Teardown, Staging Cleanup & Clean WAL Checkpoint ---");
     daemon
         .shutdown()
         .await

@@ -213,7 +213,7 @@ pub fn pick_folder_dialog(title: &str) -> Option<String> {
     }
 }
 
-/// Opens a native OS file picker dialog with a custom description and semicolon-separated pattern (e.g. "*.torrent").
+/// Opens a native OS file picker dialog with a custom description and semicolon-separated pattern (e.g. "*.txt;*.urls").
 pub fn pick_file_dialog(title: &str, filter_label: &str, pattern: &str) -> Option<String> {
     #[cfg(target_os = "windows")]
     {

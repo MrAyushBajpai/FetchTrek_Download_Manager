@@ -150,10 +150,6 @@ fn restore_session_context(
 
 pub fn detect_stream_protocol(url: &str, mime_type: Option<&str>) -> Option<&'static str> {
     let url_lower = url.to_lowercase();
-    if url_lower.starts_with("magnet:?") {
-        return Some("bittorrent");
-    }
-
     let url_path = url_lower
         .split('?')
         .next()
@@ -162,9 +158,6 @@ pub fn detect_stream_protocol(url: &str, mime_type: Option<&str>) -> Option<&'st
         .next()
         .unwrap_or("");
 
-    if url_path.ends_with(".torrent") {
-        return Some("bittorrent");
-    }
     if url_path.ends_with(".m3u8") || url_lower.contains(".m3u8?") || url_lower.contains(".m3u8#") {
         return Some("hls");
     }
@@ -174,9 +167,6 @@ pub fn detect_stream_protocol(url: &str, mime_type: Option<&str>) -> Option<&'st
 
     if let Some(mime) = mime_type {
         let mime_lower = mime.to_lowercase();
-        if mime_lower.contains("x-bittorrent") {
-            return Some("bittorrent");
-        }
         if mime_lower.contains("vnd.apple.mpegurl") || mime_lower.contains("x-mpegurl") {
             return Some("hls");
         }
@@ -229,24 +219,13 @@ pub fn is_windows_reserved_device_name(name: &str) -> bool {
     )
 }
 
-/// Validates download URL scheme against allowed protocols (http, https, magnet, or local .torrent).
+/// Validates download URL scheme against allowed protocols (`http://` and `https://`).
 pub fn validate_download_url(url: &str) -> Result<(), DaemonError> {
-    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("magnet:?") {
-        return Ok(());
-    }
-    let path = std::path::Path::new(url);
-    if path.is_absolute()
-        && path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|ext| ext.eq_ignore_ascii_case("torrent"))
-            .unwrap_or(false)
-        && path.exists()
-    {
+    if url.starts_with("http://") || url.starts_with("https://") {
         return Ok(());
     }
     Err(DaemonError::Internal(format!(
-        "Invalid or rejected URL scheme/path: '{url}'. Allowed: http://, https://, magnet:?, or local absolute .torrent file."
+        "Invalid or rejected URL scheme/path: '{url}'. Allowed: http:// or https://."
     )))
 }
 
@@ -581,27 +560,12 @@ impl TaskController {
         }
 
         let context = session_context.unwrap_or_default();
-        let initial_proto = detect_stream_protocol(url, None);
-        let (probe_res, detected_protocol) = if initial_proto == Some("bittorrent") {
-            (
-                fetchtrek_core::ProbeResult {
-                    supports_ranges: false,
-                    total_bytes: None,
-                    etag: None,
-                    mime_type: Some("application/x-bittorrent".into()),
-                    suggested_filename: None,
-                },
-                Some("bittorrent"),
-            )
-        } else {
-            let probe = self
-                .transport
-                .probe(url, &context)
-                .await
-                .map_err(|e| DaemonError::Internal(format!("Probe failed: {}", e)))?;
-            let proto = detect_stream_protocol(url, probe.mime_type.as_deref());
-            (probe, proto)
-        };
+        let probe_res = self
+            .transport
+            .probe(url, &context)
+            .await
+            .map_err(|e| DaemonError::Internal(format!("Probe failed: {}", e)))?;
+        let detected_protocol = detect_stream_protocol(url, probe_res.mime_type.as_deref());
 
         let (total_bytes, protocol_str) = match detected_protocol {
             Some(p) => (0u64, p),
@@ -612,14 +576,6 @@ impl TaskController {
             .map(|s| s.to_string())
             .or(probe_res.suggested_filename)
             .unwrap_or_else(|| {
-                if url.starts_with("magnet:?") {
-                    if let Ok(magnet) = fetchtrek_protocols::MagnetLink::parse(url) {
-                        if let Some(dn) = magnet.display_name {
-                            return dn;
-                        }
-                    }
-                    return "torrent_download".to_string();
-                }
                 url.split('/')
                     .next_back()
                     .filter(|s| !s.is_empty())
@@ -813,38 +769,6 @@ impl TaskController {
                     &self_clone,
                     task.clone(),
                     Arc::clone(&task_context),
-                    cancel_rx,
-                    Arc::clone(&downloaded_bytes),
-                    Arc::clone(&speed_bps),
-                    Arc::clone(&active_connections),
-                );
-
-                let session = ActiveTaskSession {
-                    task_id,
-                    uuid: task.uuid,
-                    total_bytes: total_bytes_atomic,
-                    cancel_tx,
-                    downloaded_bytes: Arc::clone(&downloaded_bytes),
-                    bytes_received: Arc::clone(&downloaded_bytes),
-                    bytes_committed: Arc::clone(&downloaded_bytes),
-                    speed_bps,
-                    active_connections,
-                    segment_cursors: session_cursors,
-                    context: task_context,
-                    join_handle: Some(join_handle),
-                };
-
-                sessions.insert(task_id, session);
-                self_clone.session_notify.notify_one();
-                return Ok(());
-            }
-
-            // BitTorrent session routing
-            if task.protocol == "bittorrent" {
-                let mut sessions = self_clone.active_sessions.write().await;
-                let join_handle = crate::torrent_controller::start_torrent_download(
-                    &self_clone,
-                    task.clone(),
                     cancel_rx,
                     Arc::clone(&downloaded_bytes),
                     Arc::clone(&speed_bps),

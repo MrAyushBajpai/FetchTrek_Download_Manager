@@ -154,10 +154,7 @@ pub fn inspect_clipboard_for_url() -> Option<String> {
     if trimmed.is_empty() || trimmed.len() > 2048 {
         return None;
     }
-    if trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("magnet:")
-    {
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         Some(trimmed.to_string())
     } else {
         None

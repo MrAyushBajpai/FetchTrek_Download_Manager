@@ -3,14 +3,13 @@
 [![CI](https://github.com/MrAyushBajpai/FetchTrek_Download_Manager/actions/workflows/ci.yml/badge.svg)](https://github.com/MrAyushBajpai/FetchTrek_Download_Manager/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-FetchTrek is a desktop download manager, media stream capture engine, and BitTorrent client written in Rust. A background daemon handles transfers, disk storage, and SQLite state while the Slint GUI, CLI, and browser extension connect over local IPC.
+FetchTrek is a desktop download manager and media stream capture engine written in Rust. A background daemon handles transfers, disk storage, and SQLite state while the Slint GUI, CLI, and browser extension connect over local IPC.
 
 ## Features
 
 - **Segmented HTTP/HTTPS transfers**: Splits range-capable downloads across concurrent workers with work-stealing bisection, `ETag` / `If-Range` pinning, `HEAD` to `GET` fallback (`400`/`403`/`405`/`501`), redirect filename resolution, `15s` connect / `30s` read timeouts, and exponential-backoff retries from the last committed byte cursor.
 - **Media stream capture**: Parses HLS (`.m3u8`) and MPEG-DASH (`.mpd`) manifests, decrypts AES-128-CBC segments, aligns MPEG-TS `0x47` sync packets, and assembles `.ts` or fragmented `.mp4` streams (with `ffmpeg` remux fallback when needed).
-- **BitTorrent client**: Supports `.torrent` files and `magnet:` URIs with Bencode parsing, BEP 0003 peer wire framing, HTTP and BEP 0015 UDP tracker announces, rarest-first piece selection, and SHA-1 verification.
-- **Desktop GUI (`fetchtrek-ui`)**: Built with Slint. Supports Auto, Dark (default), Light, and AMOLED Black themes, Reduce Motion mode, Explorer-style resizable table columns with double-click auto-fit, a live segment chunk map and 60-second speed chart inspector, a 4-tab Add modal (URL, Torrent, Batch URLs, URL file import), and Windows system tray integration with completion notifications.
+- **Desktop GUI (`fetchtrek-ui`)**: Built with Slint. Supports Auto, Dark (default), Light, and AMOLED Black themes, Reduce Motion mode, Explorer-style resizable table columns with double-click auto-fit, a live segment chunk map and 60-second speed chart inspector, a 3-tab Add modal (URL, Batch URLs, URL file import), and Windows system tray integration with completion notifications.
 - **Crash recovery & local state**: Uses SQLite WAL mode with cluster-boundary cursor rewinding, `.fetchtrek_temp_<id>.part` staging files, backup-and-replace commits, lazy 16 MiB slab allocation, and lazy DPAPI credential encryption on Windows (`vault.db`).
 - **Browser integration**: Chromium Manifest V3 extension (`extensions/chromium`) intercepts downloads, sniffs media streams, captures session cookies/headers, and forwards tasks through `fetchtrek-host`.
 
@@ -24,7 +23,7 @@ apps/
   fetchtrek-host       Native Messaging bridge for browsers (auto-starts daemon)
 crates/
   fetchtrek-core       Segmented scheduler, transfer coordinator, rate limiter
-  fetchtrek-protocols  HTTP, HLS/DASH, muxer, and BitTorrent implementations
+  fetchtrek-protocols  HTTP, HLS/DASH manifest parsing, and TS/MP4 muxing
   fetchtrek-storage    Sparse file allocation, positional I/O, lazy 16 MiB slab pool
   fetchtrek-persistence SQLite WAL schema, repository, crash recovery, vault
   fetchtrek-ipc        Framed binary/JSON IPC over named pipes and Unix sockets
@@ -101,9 +100,6 @@ fetchtrek-cli add https://example.com/archive.iso --connections 8
 
 # Queue a download with an explicit path or filename
 fetchtrek-cli add https://example.com/archive.iso --dest ./downloads --name custom.iso
-
-# Queue a torrent file or magnet link
-fetchtrek-cli add "magnet:?xt=urn:btih:..."
 
 # List, inspect, watch, pause, resume, or cancel tasks
 fetchtrek-cli list

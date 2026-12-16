@@ -192,8 +192,6 @@ fn submit_url_task(cmd_tx: &tokio::sync::mpsc::Sender<UiCommand>, spec: SubmitTa
         .filter(|s| !s.is_empty());
     let filename = if let Some(name) = explicit {
         Some(name.to_string())
-    } else if url.starts_with("magnet:?") {
-        None
     } else {
         url.rsplit(['/', '\\'])
             .next()
@@ -309,7 +307,6 @@ fn main() -> Result<(), slint::PlatformError> {
         let cur_dest = initial_settings.default_download_path.clone();
         main_window.set_add_form_data(AddTaskFormData {
             url: "https://releases.ubuntu.com/24.04/ubuntu-24.04-desktop-amd64.iso".into(),
-            torrent_source: "".into(),
             batch_urls: "".into(),
             import_file_path: "".into(),
             destination_path: cur_dest.into(),
@@ -536,7 +533,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 let detected_url = clipboard::inspect_clipboard_for_url().unwrap_or_default();
                 let form = AddTaskFormData {
                     url: detected_url.into(),
-                    torrent_source: "".into(),
                     batch_urls: "".into(),
                     import_file_path: "".into(),
                     destination_path: cur_dest.into(),
@@ -583,24 +579,6 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Modal Browse .torrent
-    {
-        let weak_win = main_window.as_weak();
-        main_window.on_add_modal_browse_torrent(move || {
-            if let Some(file) = config::pick_file_dialog(
-                "Select Torrent File",
-                "Torrent Files (*.torrent)",
-                "*.torrent",
-            ) {
-                if let Some(win) = weak_win.upgrade() {
-                    let mut data = win.get_add_form_data();
-                    data.torrent_source = file.into();
-                    win.set_add_form_data(data);
-                }
-            }
-        });
-    }
-
     // Modal Browse URL list file
     {
         let weak_win = main_window.as_weak();
@@ -633,7 +611,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Modal Submit (handles all 4 tabs cleanly)
+    // Modal Submit (handles all 3 tabs cleanly)
     {
         let weak_win = main_window.as_weak();
         let cmd_tx = bridge.command_tx.clone();
@@ -654,16 +632,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             cookies: non_empty_opt(&form.cookies),
                         },
                     ),
-                    1 => submit_url_task(
-                        &cmd_tx,
-                        SubmitTaskSpec {
-                            url: &form.torrent_source,
-                            dest_dir: &form.destination_path,
-                            connections: conns,
-                            ..Default::default()
-                        },
-                    ),
-                    2 => {
+                    1 => {
                         for url in config::parse_urls_from_text(&form.batch_urls) {
                             submit_url_task(
                                 &cmd_tx,
@@ -676,7 +645,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             );
                         }
                     }
-                    3 => {
+                    2 => {
                         if let Ok(raw) = std::fs::read_to_string(form.import_file_path.trim()) {
                             for url in config::parse_urls_from_text(&raw) {
                                 submit_url_task(

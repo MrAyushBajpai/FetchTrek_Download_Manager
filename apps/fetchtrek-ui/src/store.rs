@@ -104,9 +104,6 @@ pub fn extract_file_type(filename: &str) -> String {
         return "MISC".to_string();
     };
     let ext = raw_ext.trim().to_ascii_uppercase();
-    if ext == "TORRENT" {
-        return "TORR".to_string();
-    }
     if ext.len() <= 5 && COMMON_FILE_TYPES.contains(&ext.as_str()) {
         ext
     } else {
@@ -129,9 +126,7 @@ pub fn map_task_state_to_display(state: TaskState) -> TaskDisplayStatus {
 
 pub fn infer_protocol(url: &str) -> String {
     let lower = url.trim().to_ascii_lowercase();
-    if lower.starts_with("magnet:?") || lower.ends_with(".torrent") {
-        "bittorrent".to_string()
-    } else if lower.contains(".m3u8") {
+    if lower.contains(".m3u8") {
         "hls".to_string()
     } else if lower.contains(".mpd") {
         "dash".to_string()
@@ -341,9 +336,6 @@ impl TaskStore {
             "queued" => matches!(record.status, TaskState::Queued | TaskState::Retrying),
             "direct http/s" | "http" | "https" => matches!(proto.as_str(), "" | "http" | "https"),
             "media streams" | "media" => matches!(proto.as_str(), "hls" | "dash"),
-            "bittorrent" | "torrent" => {
-                matches!(proto.as_str(), "bittorrent" | "torrent" | "magnet")
-            }
             _ => true,
         };
 
@@ -508,9 +500,6 @@ impl TaskStore {
 
     fn set_aggregate_speed(&mut self, bps: u64, window: &MainWindow) {
         if self.last_global_download_speed_bps != Some(bps) {
-            if self.last_global_download_speed_bps.is_none() {
-                window.set_aggregate_upload_speed(SharedString::from("0.0 B/s"));
-            }
             window.set_aggregate_download_speed(SharedString::from(format_speed(bps)));
             self.last_global_download_speed_bps = Some(bps);
         }

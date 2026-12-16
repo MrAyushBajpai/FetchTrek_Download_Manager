@@ -62,16 +62,14 @@ fn test_byte_range_invariant_violation_panics() {
 fn test_protocol_and_segment_status_representations() {
     assert_eq!(Protocol::Http as u8, 0);
     assert_eq!(Protocol::Https as u8, 1);
-    assert_eq!(Protocol::BitTorrent as u8, 2);
-    assert_eq!(Protocol::Hls as u8, 3);
-    assert_eq!(Protocol::Dash as u8, 4);
+    assert_eq!(Protocol::Hls as u8, 2);
+    assert_eq!(Protocol::Dash as u8, 3);
 
     assert_eq!(Protocol::try_from(0), Ok(Protocol::Http));
     assert_eq!(Protocol::try_from(1), Ok(Protocol::Https));
-    assert_eq!(Protocol::try_from(2), Ok(Protocol::BitTorrent));
-    assert_eq!(Protocol::try_from(3), Ok(Protocol::Hls));
-    assert_eq!(Protocol::try_from(4), Ok(Protocol::Dash));
-    assert_eq!(Protocol::try_from(5), Err(()));
+    assert_eq!(Protocol::try_from(2), Ok(Protocol::Hls));
+    assert_eq!(Protocol::try_from(3), Ok(Protocol::Dash));
+    assert_eq!(Protocol::try_from(4), Err(()));
 
     assert_eq!(SegmentStatus::Pending as u8, 0);
     assert_eq!(SegmentStatus::Downloading as u8, 1);

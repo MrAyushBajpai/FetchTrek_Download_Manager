@@ -496,10 +496,10 @@ fn test_focus_task_separates_inspect_from_batch_selection_and_arrow_keys() {
 
 #[test]
 fn test_protocol_filtering_and_theme_tokens() {
-    assert_eq!(infer_protocol("magnet:?xt=urn:btih:1234"), "bittorrent");
     assert_eq!(infer_protocol("https://cdn.site/live/master.m3u8"), "hls");
     assert_eq!(infer_protocol("https://cdn.site/dash/manifest.mpd"), "dash");
     assert_eq!(infer_protocol("https://cdn.site/file.iso"), "http");
+    assert_eq!(infer_protocol("magnet:?xt=urn:btih:1234"), "http");
 
     assert_eq!(
         parse_urls_from_text("# comment\n  https://a.com/1.zip  \n\nhttps://b.com/2.zip\n"),
@@ -515,19 +515,18 @@ fn test_protocol_filtering_and_theme_tokens() {
 
     let mut summaries = make_test_summaries();
     summaries[1].protocol = "hls".to_string();
-    summaries[2].protocol = "bittorrent".to_string();
+    summaries[2].protocol = "dash".to_string();
     store.set_initial_tasks(summaries, &window);
 
     store.set_filter("Direct HTTP/S", &window);
     assert_eq!(model.row_count(), 2);
+    assert_eq!(model.row_data(0).unwrap().id.as_str(), "1");
+    assert_eq!(model.row_data(1).unwrap().id.as_str(), "4");
 
     store.set_filter("Media Streams", &window);
-    assert_eq!(model.row_count(), 1);
+    assert_eq!(model.row_count(), 2);
     assert_eq!(model.row_data(0).unwrap().id.as_str(), "2");
-
-    store.set_filter("BitTorrent", &window);
-    assert_eq!(model.row_count(), 1);
-    assert_eq!(model.row_data(0).unwrap().id.as_str(), "3");
+    assert_eq!(model.row_data(1).unwrap().id.as_str(), "3");
 
     // Verify reactive theme switching & reduce-motion tokens
     let tokens = window.global::<DesignTokens>();
@@ -577,7 +576,7 @@ fn test_extract_file_type_whitelist_and_misc_fallback() {
         ("bundle.7z", "7Z"),
         ("archive.tar.xz", "XZ"),
         ("webfonts.woff2", "WOFF2"),
-        ("debian.torrent", "TORR"),
+        ("debian.torrent", "MISC"),
         ("README", "MISC"),
         ("weird.", "MISC"),
         ("data.unknownext99", "MISC"),

@@ -30,4 +30,4 @@
 
 - **RAM**: 128 MB minimum (Daemon idle: < 25 MB; Active download with 256 slabs: < 60 MB).
 - **Disk**: 50 MB available storage for binaries and SQLite WAL persistence.
-- **CPU**: Any x86_64 or aarch64 processor supporting SSE4.2 / ARMv8 NEON (for hardware SHA-1/SHA-256 and AES acceleration).
+- **CPU**: Any x86_64 or aarch64 processor supporting SSE4.2 / ARMv8 NEON (for hardware SHA-256 and AES acceleration).

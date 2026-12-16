@@ -183,7 +183,7 @@ impl NetworkTransport for HttpTransport {
                     }
                 }
 
-                // Strictly validate Content-Range response header (BEP/HTTP 206 contract)
+                // Strictly validate Content-Range response header (RFC 9110 / HTTP 206 contract)
                 let content_range = resp
                     .headers()
                     .get(CONTENT_RANGE)

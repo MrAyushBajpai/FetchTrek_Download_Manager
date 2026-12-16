@@ -263,8 +263,9 @@ async fn test_daemon_input_validation() {
     assert!(validate_download_url("https://example.com/file.zip").is_ok());
     assert!(
         validate_download_url("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
-            .is_ok()
+            .is_err()
     );
+    assert!(validate_download_url("C:\\downloads\\linux.torrent").is_err());
 
     assert!(controller
         .add_task("file:///etc/shadow", None, None, None, None)
@@ -280,6 +281,16 @@ async fn test_daemon_input_validation() {
         .is_err());
     assert!(controller
         .add_task("javascript:alert(1)", None, None, None, None)
+        .await
+        .is_err());
+    assert!(controller
+        .add_task(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            None,
+            None,
+            None,
+            None,
+        )
         .await
         .is_err());
 
